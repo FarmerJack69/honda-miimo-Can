@@ -1,0 +1,86 @@
+# Honda Miimo HRM310 — CAN bus decode notes
+
+Independently measured on one HRM310 (software "M020500"). Bytes are numbered b0–b7.
+
+## Bus basics
+- **500 kbit/s**, 11-bit standard IDs, 8-byte frames, ~270 frames/s with the mower on. No extended IDs.
+- 12 IDs in normal running: 080, 081, 090, 091, 300 (9 pages), 301, 311, 321, 331, 341, 3A0, 501. No other IDs appeared on mode changes, timer edits or menu use.
+- Bus is silent when the mower is off (the On key is hardwired).
+- ESP32 tip: use `rx_queue_len: 256` or the driver drops ~half the frames.
+
+## 0x080 — display unit → main board
+| Byte | Meaning |
+|---|---|
+| b0 | UI flags: 0x81/0x89 PIN screen, 0x8D unlocked (bit 0x04), bit 0x08 cover open, bit 0x80 cleared when the cover closes with a command |
+| b1 | **Command / mode** (table below) |
+| b2 | 02 PIN screen, 03 unlocked, 0x27 Auto, 0x07 Manual, bit 0x80 at shutdown |
+| b3 | 0x3A (constant so far) |
+| b4–b6 | Mode parameters |
+| b7 | **Keypad**: 0x00–0x09 digits, 0x0A Auto/Man, 0x0B Enter, 0x0C Up, 0x0D Down, 0x0E Back, 0x0F none. Home has no code. |
+
+### Command byte (b1)
+| Situation | Frame | b1 |
+|---|---|---|
+| Auto (cover closed) | `01 21 27 3A 3A 0D 02 0F` | 0x21 |
+| Auto, timer slot starts (display sends it by itself) | `01 21 27 3A 3A 06 01 0F` | 0x21 |
+| Auto, outside the timer slot (display sends it by itself) | `01 24 03 3A 00 00 00 0F` | 0x24 |
+| Home → Stay at home | `01 02 03 3A 00 00 00 0F` | 0x02 |
+| Home → Restart on next timer, off the dock (goes home) | `01 02 03 3A 00 00 00 0F` | 0x02 |
+| Home → Restart on next timer, on the dock (waiting) | `01 04 03 3A 00 00 00 0F` | 0x04 |
+| Manual → Mow then resume auto timer | `01 11 07 3A 00 05 20 0F` | 0x11 |
+| Cover open / stopped | `89 00 03 3A …` | 0x00 |
+
+Looks like a bit-field: 0x20 Auto, 0x10 Manual, 0x01 mow now, 0x02 go home, 0x04 wait for timer.
+Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
+
+**The display owns the schedule.** Editing the work timer puts nothing on the bus. At slot boundaries the display changes b1 by itself (cover stays closed) and the main board reacts. "Stay at home" and "Restart on next timer" send the same 0x02; only 0x300 page 06 differs.
+
+## 0x300 page 06, b6 — display screen / state ID
+| Value | Seen when |
+|---|---|
+| 0x00 | Stopped / error |
+| 0x02 | Docked, waiting for next timer |
+| 0x06 | Mowing |
+| 0x0A | Waiting to charge to 100 % (Auto) |
+| 0x0D | Auto, outside timer slot |
+| 0x13 | Menu / Home options |
+| 0x14 | Stay at home selected / homing |
+| 0x15 | Restart on next timer selected |
+
+## 0x301 — main-board state
+| Phase | Frame | b1 | b6 |
+|---|---|---|---|
+| Ready | `02 01 … 01 00` | 0x01 | 0x01 |
+| Pre-start beeps | b1 01↔09 | 0x08 buzzer | 0x01 |
+| Blades spin up | `02 03 … 02 00` | 0x02 blade | 0x02 |
+| Mowing | `02 07 … 06 00` | 0x04 drive | 0x06 |
+| Homing | `02 05 … 1x 00` | drive, no blade | 0x10 homing |
+| Docked, charging | `82 11 … 21 00` | 0x10 | 0x20 charging |
+| Cover open / STOP | `02 C1 … 01 00` | 0xC0 | 0x01 |
+- b0 bit 0x80 = on dock / charging.
+- **b2** = bump sensor (0x01 / 0x03) or lift sensor (0x0C). **b7** = event: 0x02 collision, 0x01 lift.
+- Lifting with the cover open only sets b2 = 0x0C (no lift event, no alarm). The lift alarm only arms while active.
+
+## 0x081 / 0x090 / 0x3A0
+b1 0x20 = cover open, 0x02 = lifted. 0x081 and 0x3A0 b3 0x80 = warning active ("Outside loop", "Mower lifted").
+
+## 0x321 — battery and charging
+| Bytes | Meaning |
+|---|---|
+| b1–b2 (BE) | Battery voltage × 100 (22.2 V nominal pack) |
+| b3–b4 (BE) | Current, ≈ ×10 mA (~2.15 A charging) |
+| b5 | Battery % (matches the screen; voltage-based) |
+| b6–b7 (BE) | Dock / charger voltage × 100 (~29 V loaded) |
+| b0 | Rises slowly while charging — probably battery temperature °C |
+
+## Others
+| ID | Notes |
+|---|---|
+| 0x091 | Boundary-wire signal: docked `01 00 0C 0C 01 xx xx xx`; off the dock b2/b3 drop from 0C to 01–08 and vary while mowing. |
+| 0x311 | b5 drifts (temperature?) |
+| 0x331 | b1 slowly rising (temperature or counter) |
+| 0x341 | Four 16-bit BE values (motor / sensor?) |
+| 0x501 | ASCII software version, e.g. "M020500 " |
+
+## Transmitting (not working yet)
+See the README's "Help wanted" section.

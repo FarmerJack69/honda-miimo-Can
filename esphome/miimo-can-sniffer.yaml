@@ -1,0 +1,268 @@
+# Honda Miimo HRM310/520 CAN sniffer — LISTEN-ONLY (never transmits or ACKs)
+# https://github.com/farmerjack69/honda-miimo-can
+#
+# Hardware: ESP32 DevKit (WROOM-32) + SN65HVD230 module with R2 (120 ohm) removed.
+#   3V3 -> 3V3, GND -> GND + Miimo black, CTX -> GPIO5, CRX -> GPIO4,
+#   CANH -> Miimo blue, CANL -> Miimo green. Miimo red NOT connected.
+# Bus: 500 kbit/s, 11-bit IDs. See docs/can-decode.md for the byte meanings.
+#
+# Secrets needed in secrets.yaml: wifi_ssid, wifi_password, api_key, ota_password.
+
+esphome:
+  name: miimo-can-sniffer
+  friendly_name: Miimo CAN Sniffer
+
+esp32:
+  board: esp32dev
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+globals:
+  - id: frame_count
+    type: uint32_t
+    initial_value: '0'
+  - id: batt_pct
+    type: int
+    initial_value: '-1'
+  - id: batt_v
+    type: float
+    initial_value: 'NAN'
+  - id: batt_i
+    type: float
+    initial_value: 'NAN'
+  - id: dock_v
+    type: float
+    initial_value: 'NAN'
+  - id: f301
+    type: std::array<uint8_t, 8>
+  - id: f081_b1
+    type: uint8_t
+    initial_value: '0'
+  - id: f081_b3
+    type: uint8_t
+    initial_value: '0'
+  - id: last_cmd
+    type: int
+    initial_value: '-1'
+  - id: last_state
+    type: int
+    initial_value: '-1'
+  - id: ev_buf
+    type: std::string
+  - id: ev_dirty
+    type: bool
+    initial_value: 'false'
+  - id: ev_seq
+    type: int
+    initial_value: '0'
+  - id: ev_last
+    type: std::array<uint64_t, 5>
+  - id: ev_seen
+    type: std::array<bool, 5>
+  - id: nid_buf
+    type: std::string
+  - id: nid_dirty
+    type: bool
+    initial_value: 'false'
+
+canbus:
+  - platform: esp32_can
+    id: miimo_can
+    tx_pin: GPIO5          # required by the driver, never driven in LISTENONLY
+    rx_pin: GPIO4
+    can_id: 0x7FF
+    bit_rate: 500kbps
+    mode: LISTENONLY
+    rx_queue_len: 256      # IMPORTANT: the default queue drops ~half the frames
+    on_frame:
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              id(frame_count)++;
+              auto addlog = [](std::string &buf, const std::string &e) {
+                std::string b = e + " | " + buf;
+                if (b.size() > 250) { size_t cut = b.rfind(" | ", 250); b = b.substr(0, cut == std::string::npos ? 250 : cut); }
+                buf = b;
+              };
+              auto hex = [&](const char *prefix) {
+                char eb[64];
+                int q = snprintf(eb, sizeof(eb), "%s%03X", prefix, (unsigned) can_id);
+                for (size_t i = 0; i < x.size() && i < 8; i++) q += snprintf(eb + q, sizeof(eb) - q, " %02X", x[i]);
+                return std::string(eb);
+              };
+              // Decoded values
+              if (can_id == 0x321 && x.size() >= 8) {
+                id(batt_v) = ((x[1] << 8) | x[2]) / 100.0f;
+                id(batt_i) = ((x[3] << 8) | x[4]) / 100.0f;
+                id(batt_pct) = x[5];
+                id(dock_v) = ((x[6] << 8) | x[7]) / 100.0f;
+              }
+              if (can_id == 0x301 && x.size() >= 8) { for (int i = 0; i < 8; i++) id(f301)[i] = x[i]; }
+              if (can_id == 0x081 && x.size() >= 4) { id(f081_b1) = x[1]; id(f081_b3) = x[3]; }
+              if (can_id == 0x080 && x.size() >= 2 && x[1] != id(last_cmd)) {
+                id(last_cmd) = x[1];
+                const char *m;
+                switch (x[1]) {
+                  case 0x00: m = "None (cover open)"; break;
+                  case 0x02: m = "Home"; break;
+                  case 0x04: m = "Home (wait for timer)"; break;
+                  case 0x11: m = "Manual"; break;
+                  case 0x21: m = "Auto"; break;
+                  case 0x24: m = "Auto (outside timer)"; break;
+                  default: m = nullptr;
+                }
+                char mb[32];
+                if (m) snprintf(mb, sizeof(mb), "%s", m); else snprintf(mb, sizeof(mb), "Unknown 0x%02X", x[1]);
+                id(mode_text).publish_state(mb);
+              }
+              if (can_id == 0x300 && x.size() >= 7 && x[0] == 0x06 && x[6] != id(last_state)) {
+                id(last_state) = x[6];
+                const char *st;
+                switch (x[6]) {
+                  case 0x00: st = "Stopped / error"; break;
+                  case 0x02: st = "Docked, waiting for timer"; break;
+                  case 0x06: st = "Mowing"; break;
+                  case 0x0A: st = "Waiting to charge"; break;
+                  case 0x0D: st = "Outside timer"; break;
+                  case 0x13: st = "Menu"; break;
+                  case 0x14: st = "Stay at home / homing"; break;
+                  case 0x15: st = "Restart on next timer"; break;
+                  default: st = nullptr;
+                }
+                char sb[40];
+                if (st) snprintf(sb, sizeof(sb), "%s", st); else snprintf(sb, sizeof(sb), "Unknown 0x%02X", x[6]);
+                id(state_text).publish_state(sb);
+              }
+              // Event log: every payload change of the key IDs
+              static const uint16_t watch[5] = {0x080, 0x081, 0x090, 0x3A0, 0x301};
+              for (int w = 0; w < 5; w++) {
+                if (can_id != watch[w]) continue;
+                uint64_t v = 0;
+                for (size_t i = 0; i < x.size() && i < 8; i++) v = (v << 8) | x[i];
+                if (id(ev_seen)[w] && id(ev_last)[w] != v) {
+                  id(ev_seq)++;
+                  char pre[16]; snprintf(pre, sizeof(pre), "#%d ", id(ev_seq));
+                  addlog(id(ev_buf), hex(pre));
+                  id(ev_dirty) = true;
+                }
+                id(ev_last)[w] = v; id(ev_seen)[w] = true;
+              }
+              // New-ID log: anything outside the 12 known IDs
+              static const uint16_t known[12] = {0x080, 0x081, 0x090, 0x091, 0x300, 0x301, 0x311, 0x321, 0x331, 0x341, 0x3A0, 0x501};
+              bool is_known = false;
+              for (int k = 0; k < 12; k++) if (can_id == known[k]) { is_known = true; break; }
+              if (!is_known) { addlog(id(nid_buf), hex("")); id(nid_dirty) = true; }
+
+interval:
+  - interval: 200ms
+    then:
+      - lambda: |-
+          if (id(ev_dirty)) { id(ev_dirty) = false; id(event_log).publish_state(id(ev_buf)); }
+          if (id(nid_dirty)) { id(nid_dirty) = false; id(new_id_log).publish_state(id(nid_buf)); }
+
+sensor:
+  - platform: template
+    name: "CAN frames/s"
+    unit_of_measurement: "frames/s"
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(frame_count); id(frame_count) = 0; return c / 10.0f;
+  - platform: template
+    name: "Battery"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      if (id(batt_pct) < 0) return NAN;
+      return id(batt_pct);
+  - platform: template
+    name: "Battery voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: return id(batt_v);
+  - platform: template
+    name: "Battery current"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: return id(batt_i);
+  - platform: template
+    name: "Dock voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: return id(dock_v);
+
+binary_sensor:
+  - platform: template
+    name: "Charging"
+    device_class: battery_charging
+    lambda: return (id(f301)[0] & 0x80) != 0;
+  - platform: template
+    name: "On dock"
+    device_class: plug
+    lambda: return id(dock_v) > 5.0f;
+  - platform: template
+    name: "Cover open"
+    device_class: opening
+    lambda: return (id(f081_b1) & 0x20) != 0;
+  - platform: template
+    name: "Lifted"
+    device_class: problem
+    lambda: return (id(f081_b1) & 0x02) != 0;
+  - platform: template
+    name: "Warning active"
+    device_class: problem
+    lambda: return (id(f081_b3) & 0x80) != 0;
+  - platform: template
+    name: "Bump"
+    lambda: return (id(f301)[2] & 0x03) != 0;
+  - platform: template
+    name: "Blades running"
+    device_class: running
+    lambda: return (id(f301)[1] & 0x02) != 0;
+  - platform: template
+    name: "Driving"
+    device_class: moving
+    lambda: return (id(f301)[1] & 0x04) != 0;
+  - platform: template
+    name: "Homing"
+    lambda: return (id(f301)[6] & 0x10) != 0;
+
+text_sensor:
+  - platform: template
+    id: mode_text
+    name: "Mode"
+  - platform: template
+    id: state_text
+    name: "State"
+  - platform: template
+    id: event_log
+    name: "Event log"
+  - platform: template
+    id: new_id_log
+    name: "New ID log"
