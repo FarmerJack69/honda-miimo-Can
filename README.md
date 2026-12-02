@@ -2,7 +2,7 @@
 
 **Make a "dumb" Honda Miimo HRM310 / HRM520 robot mower talk to Home Assistant, via its internal CAN bus and an ESP32 (ESPHome).**
 
-> ⚠️ **Status: work in progress.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). **Sending commands does not work yet** — see [Help wanted](#help-wanted-our-frames-get-rejected) below.
+> ⚠️ **Status: work in progress.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). **Transmitting onto the bus now works** (Dec 2026) — but only with a proper transceiver, see [Solved: our frames got rejected](#solved-our-frames-got-rejected). Commanding the mower is the next step.
 >
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Honda. You modify your own mower at your own risk.
 
@@ -33,9 +33,10 @@ _Photos of the connector location: TODO_
 | Part | Notes |
 |---|---|
 | ESP32 DevKit (WROOM-32) | Any ESP32 with a TWAI/CAN controller (not C2/C61). |
-| SN65HVD230 CAN transceiver module (e.g. GY-230) | 3.3 V. **Remove R2 (the 120 Ω terminator).** |
+| CAN transceiver | **For transmitting, use a genuine 5 V transceiver** (TJA1050/TJA1051/TCAN1042 etc.). The cheap blue **GY-230 "VP230" SN65HVD230 modules receive fine but their frames are rejected by the mower** — see [Solved](#solved-our-frames-got-rejected). For read-only sniffing a GY-230 works. **Remove any 120 Ω terminator** (R2 on the GY-230, jumper J1 on MCP2515 boards). |
 | Jumper wires / mating plug | A Dr.H DLC harness may be the proper mating plug. |
 
+### Option A — read-only sniffer (ESP32 TWAI + GY-230)
 | SN65HVD230 | Connect to |
 |---|---|
 | 3V3 | ESP32 3V3 |
@@ -47,10 +48,26 @@ _Photos of the connector location: TODO_
 
 Miimo red stays **disconnected**.
 
+### Option B — transmit-capable (ESP32 + MCP2515/TJA1050 board, proven Dec 2026)
+A common blue "MCP2515 + TJA1050" SPI board (8 MHz crystal), run **stock at 5 V** from the ESP32 DevKit's VIN pin (USB-powered, ~5.0 V). Remove the J1 120 Ω jumper.
+
+| MCP2515 board | Connect to |
+|---|---|
+| VCC | ESP32 VIN (5 V) |
+| GND | ESP32 GND **and** Miimo black |
+| SCK | GPIO18 |
+| SI | GPIO23 |
+| CS | GPIO5 |
+| SO | GPIO19 **through a divider**: 2.2 kΩ from SO to GPIO19, 3.9 kΩ from GPIO19 to GND (5 V → ~3.2 V; the ESP32 is not 5 V tolerant) |
+| INT | not used |
+| CANH / CANL | Miimo blue / green |
+
+Config: [`esphome/miimo-mcp2515-tx-test.yaml`](esphome/miimo-mcp2515-tx-test.yaml). Note the MCP2515 only has two receive buffers, so with ESPHome polling it receives roughly half of the ~270 frames/s — fine for sending, not ideal as the main sniffer.
+
 ## Firmware (ESPHome)
 [`esphome/miimo-can-sniffer.yaml`](esphome/miimo-can-sniffer.yaml) — a **listen-only** sniffer (never transmits or ACKs). It exposes decoded Home Assistant sensors (battery %, voltage, current, dock voltage, mode, state, charging, cover open, lifted, bump, blades, driving, homing, on dock), plus an event log and a "new ID" log for reverse-engineering.
 
-> **Important:** set `rx_queue_len: 256`. With the ESP32 driver's default receive queue we were silently dropping about half the frames.
+> **Important:** set `rx_queue_len: 256`. Also note: on this bus a **listen-only** node sees a steady trickle of bus errors and loses some frames, while a node in **normal mode** (which ACKs) receives all ~272 frames/s cleanly. One of the mower's modules ACKs about half a bit late, which seems to upset listen-only receivers. If you need every frame, a normal-mode node with a good transceiver is better (it will ACK and can send error frames, so only do that once you're comfortable with it).
 
 ## Decoded frames
 Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
@@ -67,23 +84,25 @@ Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
 
 Notable: **the display unit owns the mowing schedule.** Timer edits never appear on the bus; at slot boundaries the display changes 0x080 b1 by itself and the main board follows, with no cover-close needed.
 
-## Help wanted: our frames get rejected
-We can read everything, but **every frame we transmit from the service port is destroyed near its end** by the mower's modules:
-- Any ID (0x050, 0x080, 0x7DF), any payload, sent right after the display's frame or at random.
-- The ESP32 reports **bit errors while transmitting**; the first error comes ~245 µs after starting an 8-byte frame (i.e. near the CRC/ACK/EOF), then every ~262 µs while it retries, until bus-off.
-- **Ruled out:** wiring/contacts (63 Ω through the whole lead), two different SN65HVD230 modules (slope and high-speed mode), RX-queue overflow, bitrate (tried 493.8 / 500 / 512.8 / 519.5 kbit/s — RX is clean from 493.8 to 512.8, TX fails at all), sample point.
-- **On the bench** (no mower) the same ESP32 + transceiver behave correctly (textbook "no ACK" error-passive retries, no bus-off).
-- ESP32 TWAI at 500k: brp 10, 16 tq, tseg1 11, tseg2 4, SJW 2 (75 % sample point).
+## Solved: our frames got rejected
+For two evenings **every frame we transmitted from the service port was destroyed near its end** — any ID (0x050, 0x080, 0x7DF), any payload, any timing. The ESP32 logged bit errors, ~245 µs into an 8-byte frame, then retried until bus-off.
 
-Next steps here: logic-analyser capture of a rejected frame, an ESP32-C6 (newer TWAI) and an MCP2515 as alternative controllers. **If you've seen this before — CAN nodes rejecting a foreign node's frames at the end of the frame — please open an issue!**
+What we ruled out along the way: wiring/contacts (63 Ω through the whole lead), bitrate (493.8–519.5 kbit/s), sample point (75 %, 81 %, 87.5 %, 94 %), timing, ID clashes, RX-queue overflow, and the CAN controller itself — an **ESP32-C6** (newer TWAI) failed the same way (40–90 bus errors per attempt; an independent observer never saw the frame).
+
+**The cause: the GY-230 "VP230" SN65HVD230 transceiver modules.** Both of ours failed; every failed attempt went through one. The moment we swapped to an **MCP2515 + TJA1050** board at 5 V, test frames went straight through: **3 out of 3 seen by an independent observer, zero bus errors.** These modules are widely sold with clone chips — fine for listening, not for transmitting on this bus.
+
+Side finding (logic analyser): one of the mower's modules ACKs about **half a bit late** on every frame (the ACK lasts ~2.75–3 µs on the bus instead of 2 µs). Probably harmless with a good transceiver, but it's the likely reason listen-only nodes see errors.
+
+Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply on any 11-bit ID.** 29-bit IDs weren't observed yet.
 
 ## Roadmap
 - [x] Find and identify the service port
 - [x] Listen-only ESPHome sniffer, bit rate (500k)
 - [x] Decode status: battery, state, docked/charging, bump, lift, cover
 - [x] Decode the command byte for every mode
-- [ ] Get our own frames accepted on the bus (see Help wanted)
-- [ ] Diagnostic (dealer-tool) request/response IDs
+- [x] Get our own frames accepted on the bus (needs a real 5 V transceiver)
+- [ ] Find out whether the main board acts on an injected mode command (0x080) — first try, off the boundary with an "outside loop" warning, had no visible effect; to retest on the dock
+- [ ] Diagnostic (dealer-tool) request/response IDs — no answer on 11-bit UDS/OBD IDs so far
 - [ ] Home Assistant `lawn_mower` entity + rain-aware automation
 - [ ] Fallback plan: a man-in-the-middle gateway between display and main board
 - [ ] Check other models (HRM300/500/3000)

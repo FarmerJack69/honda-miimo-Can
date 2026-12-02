@@ -82,5 +82,12 @@ b1 0x20 = cover open, 0x02 = lifted. 0x081 and 0x3A0 b3 0x80 = warning active ("
 | 0x341 | Four 16-bit BE values (motor / sensor?) |
 | 0x501 | ASCII software version, e.g. "M020500 " |
 
-## Transmitting (not working yet)
-See the README's "Help wanted" section.
+## Bus physics notes (Dec 2026)
+- One node ACKs ~0.5 bit late on every frame (ACK ≈ 2.75–3.0 µs on the bus vs 2.0 µs for a node ACKing on time).
+- A **listen-only** ESP32 sees ~150 bus errors/s and receives only ~160–180 of ~272 frames/s; an ESP32-C6 in **normal** mode (ACKing) receives all 272 cleanly with no errors.
+- With the "Outside loop" warning showing (cover closed, Auto, no boundary signal) the display's 0x080 alternates rapidly between several b0/b1 values (b0 01/85/00, b1 00/08/2A) instead of a steady mode frame.
+
+## Transmitting
+Works with a genuine 5 V transceiver (MCP2515 + TJA1050 tested); fails with GY-230 SN65HVD230 clone modules. See the README's "Solved" section.
+- Read-only diagnostic probe on 0x7DF / 0x7E0–0x7E7 (UDS 3E 00, 10 01, 22 F1 90; KWP 1A 80; OBD 01 00): no reply.
+- One `0x080 01 02 03 3A 00 00 00 0F` (Stay at home) sent straight after the display's frame, off-loop with a warning showing: no visible effect. To be retested on the dock.
