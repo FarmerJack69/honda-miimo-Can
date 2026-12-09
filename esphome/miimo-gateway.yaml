@@ -1,0 +1,519 @@
+# Board: Seeed Studio XIAO ESP32C6 (Seeed Studio)
+# Definition: definitions/boards/seeed_xiao_esp32c6/manifest.yaml
+#
+# Miimo gateway - FIRMWARE 3 (9 Dec 2026): transparent forwarding both ways + HOLD AT HOME patch.
+# HOLD AT HOME (switch, off at boot; HA owns the state): in display->main frames ID 0x080 only, replace
+#   b1..b6 with the genuine Stay pattern 02 03 3A 00 00 00 (keep b0 = UI/cover flags, b7 = key code).
+#   Never patches when: cover not closed (b0 & 0x7F != 0x01), b1 == 0x00 (stopped) or 0x48 (test mode),
+#   b2 == 0x02 (PIN screen), or the main ECU reports service mode (0x301 b7 & 0x80). Never touches any other ID.
+#   Only ever patches TOWARDS Stay; turning it off = Fred's own mode again.
+# Hardware: see docs/gateway.md (stripboard, XIAO ESP32-C6, 2x TJA1051T/3, 2x TQ2-4.5V bypass relays).
+# Both buses NORMAL mode (the gateway ACKs on both segments). Every standard (11-bit) frame received on
+# one side is re-sent unchanged on the other, but ONLY while the relays are in ("in circuit").
+# 2b: bench-test buttons send 50 frames from the gateway on A or B (refused below 10 V supply).
+# 2c: Restart button; after a TX-error drop to bypass the gateway reboots itself (clears any stuck resend).
+# Relays: off at boot (R6 + ALWAYS_OFF). Turned on from HA only if the supply is > 7 V.
+#   Drop to bypass on: HA off, supply < 6 V, 20 consecutive TX failures on either side (then reboot after 3 s),
+#   optional silence watchdog (off by default - on the bench only one side talks).
+# Note: in bypass the transceivers are behind the relays' NO contacts and hear nothing, so the
+#   switch-in cannot be timed to a frame gap. In testing the switch-in caused no errors.
+# KNOWN ISSUE (firmware 3): frames are forwarded from the ESPHome main loop. Wi-Fi/API activity can
+#   delay a frame long enough for the display to show a short comms error (3A071, sometimes logged).
+#   Firmware 4 moves forwarding into a dedicated high-priority task. Switch to bypass before any OTA.
+# Pins (XIAO -> GPIO):
+#   CAN A (display side):   RX D7 = GPIO17, TX D10 = GPIO18
+#   CAN B (main ECU side):  RX D5 = GPIO23, TX D8  = GPIO19
+#   Relays K1+K2 via Q1:    D4 = GPIO22 (high = gateway in circuit; R6 holds it off at boot)
+#   +8V sense:              D0 = GPIO0, divider 20k / 6k8 (x3.941)
+# Onboard antenna only. Add GPIO3 low + GPIO14 high on_boot if the U.FL antenna is ever fitted.
+
+esphome:
+  name: miimo-gateway
+  friendly_name: Miimo Gateway
+  on_boot:
+    - priority: 600
+      then:
+        - lambda: |-
+            // Run the main loop flat out so frames are forwarded within ~1 ms, not ~16 ms.
+            static esphome::HighFrequencyLoopRequester hf;
+            hf.start();
+
+esp32:
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: Miimo Gateway Fallback Hotspot
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+globals:
+  - id: frames_a              # received on A (rate counter, reset every 10 s)
+    type: uint32_t
+    initial_value: '0'
+  - id: frames_b
+    type: uint32_t
+    initial_value: '0'
+  - id: fwd_ab                # forwarded A -> B OK (rate counter)
+    type: uint32_t
+    initial_value: '0'
+  - id: fwd_ba
+    type: uint32_t
+    initial_value: '0'
+  - id: txerr_a_total         # TX failures sending on A since boot
+    type: uint32_t
+    initial_value: '0'
+  - id: txerr_b_total
+    type: uint32_t
+    initial_value: '0'
+  - id: txerr_run             # consecutive TX failures (either side)
+    type: uint32_t
+    initial_value: '0'
+  - id: relay_on              # relay drive is on
+    type: bool
+    initial_value: 'false'
+  - id: in_circuit            # relays on AND settled -> forwarding enabled
+    type: bool
+    initial_value: 'false'
+  - id: gw_state              # 0 bypass, 1 in circuit, 2 bypass (TX errors), 3 bypass (supply low),
+    type: int                 # 4 refused (supply low), 5 bypass (silence)
+    initial_value: '0'
+  - id: last_rx_a_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: last_rx_b_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: in_circuit_since_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: test_ok
+    type: uint32_t
+    initial_value: '0'
+  - id: test_fail
+    type: uint32_t
+    initial_value: '0'
+  - id: patched                # 0x080 frames patched (rate counter)
+    type: uint32_t
+    initial_value: '0'
+  - id: patched_last_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: hold_block             # 0 ok/off, 1 cover open, 2 stopped, 3 test mode, 4 PIN screen, 5 service mode
+    type: int
+    initial_value: '0'
+  - id: disp_b0
+    type: int
+    initial_value: '-1'
+  - id: disp_b1
+    type: int
+    initial_value: '-1'
+  - id: svc_mode
+    type: bool
+    initial_value: 'false'
+  - id: main_state             # 0x300 page 06 b6 from the main ECU
+    type: int
+    initial_value: '-1'
+  - id: f301_b1
+    type: int
+    initial_value: '-1'
+  - id: f301_b6
+    type: int
+    initial_value: '-1'
+
+canbus:
+  - platform: esp32_can
+    id: can_a                 # display side (U1)
+    tx_pin: GPIO18            # D10
+    rx_pin: GPIO17            # D7
+    can_id: 0x7FE
+    bit_rate: 500kbps
+    mode: NORMAL
+    on_frame:
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              id(frames_a)++;
+              id(last_rx_a_ms) = millis();
+              std::vector<uint8_t> out = x;
+              if (can_id == 0x080 && x.size() == 8 && !remote_transmission_request) {
+                id(disp_b0) = x[0]; id(disp_b1) = x[1];
+                if (id(hold_at_home).state && id(in_circuit)) {
+                  int blk = 0;
+                  if ((x[0] & 0x7F) != 0x01) blk = 1;          // cover not closed
+                  else if (x[1] == 0x00) blk = 2;              // stopped / paused
+                  else if (x[1] == 0x48) blk = 3;              // test mode
+                  else if (x[2] == 0x02) blk = 4;              // PIN screen
+                  else if (id(svc_mode)) blk = 5;              // service mode (main ECU 0x301 b7)
+                  id(hold_block) = blk;
+                  if (blk == 0) {
+                    out[1] = 0x02; out[2] = 0x03; out[3] = 0x3A; out[4] = 0x00; out[5] = 0x00; out[6] = 0x00;
+                    id(patched)++; id(patched_last_ms) = millis();
+                  }
+                } else {
+                  id(hold_block) = 0;
+                }
+              }
+              if (!id(in_circuit)) return;
+              auto err = id(can_b)->send_data(can_id, false, remote_transmission_request, out);
+              if (err == canbus::ERROR_OK) {
+                id(fwd_ab)++;
+                id(txerr_run) = 0;
+              } else {
+                id(txerr_b_total)++;
+                if (++id(txerr_run) >= 20) id(go_bypass)->execute(2);
+              }
+
+  - platform: esp32_can
+    id: can_b                 # main ECU / harness side (U2)
+    tx_pin: GPIO19            # D8
+    rx_pin: GPIO23            # D5
+    can_id: 0x7FD
+    bit_rate: 500kbps
+    mode: NORMAL
+    on_frame:
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              id(frames_b)++;
+              id(last_rx_b_ms) = millis();
+              if (can_id == 0x301 && x.size() == 8) {
+                id(svc_mode) = (x[7] & 0x80) != 0;
+                id(f301_b1) = x[1]; id(f301_b6) = x[6];
+              }
+              if (can_id == 0x300 && x.size() >= 7 && x[0] == 0x06) id(main_state) = x[6];
+              if (!id(in_circuit)) return;
+              auto err = id(can_a)->send_data(can_id, false, remote_transmission_request, x);
+              if (err == canbus::ERROR_OK) {
+                id(fwd_ba)++;
+                id(txerr_run) = 0;
+              } else {
+                id(txerr_a_total)++;
+                if (++id(txerr_run) >= 20) id(go_bypass)->execute(2);
+              }
+
+output:
+  - platform: gpio
+    id: user_led_out
+    pin:
+      number: GPIO15          # XIAO C6 yellow user LED, active low
+      inverted: true
+  - platform: gpio
+    id: relay_drive
+    pin: GPIO22               # D4 -> R5 -> Q1 base
+
+light:
+  - platform: binary
+    id: gw_led
+    name: "Gateway LED"       # lit while the gateway is in circuit
+    output: user_led_out
+
+script:
+  - id: go_bypass
+    mode: queued
+    parameters:
+      reason: int
+    then:
+      - lambda: |-
+          id(in_circuit) = false;
+          id(relay_on) = false;
+          id(gw_state) = reason;
+          if (reason != 0) ESP_LOGW("gateway", "Dropped to bypass, reason %d", reason);
+      - output.turn_off: relay_drive
+      - light.turn_off: gw_led
+      # TX errors mean a forwarded frame nobody ACKs; the TWAI controller would resend it forever.
+      # Relays are already out (Fred is stock), so reboot to clear it. HA keeps the "Bypass (TX errors)"
+      # state in history; the relays stay out after the reboot (ALWAYS_OFF) until HA turns them on again.
+      - if:
+          condition:
+            lambda: 'return reason == 2;'
+          then:
+            - delay: 3s
+            - lambda: 'App.safe_reboot();'
+
+  - id: bench_burst
+    mode: single
+    parameters:
+      side: int
+    then:
+      - if:
+          condition:
+            lambda: 'return id(supply_in).has_state() && id(supply_in).state > 10.0f;'
+          then:
+            - lambda: 'id(test_ok) = 0; id(test_fail) = 0;'
+            - repeat:
+                count: 50
+                then:
+                  - lambda: |-
+                      std::vector<uint8_t> d = {0x42, 0x45, 0x4E, 0x43, 0x48, (uint8_t) side, (uint8_t) (id(test_ok) + id(test_fail)), 0x00};
+                      canbus::Canbus *bus = side == 0 ? (canbus::Canbus *) id(can_a) : (canbus::Canbus *) id(can_b);
+                      if (bus->send_data(side == 0 ? 0x7E0 : 0x7E1, false, false, d) == canbus::ERROR_OK) id(test_ok)++;
+                      else id(test_fail)++;
+                  - delay: 20ms
+            - lambda: |-
+                char b[64];
+                snprintf(b, sizeof(b), "Side %s: %u queued OK, %u failed", side == 0 ? "A" : "B", (unsigned) id(test_ok), (unsigned) id(test_fail));
+                id(test_result).publish_state(b);
+          else:
+            - lambda: 'id(test_result).publish_state("Refused: supply not above 10 V (bench only)");'
+
+switch:
+  # on = both relays energised = gateway in the bus path, forwarding both ways.
+  - platform: template
+    id: relays
+    name: "Relays (gateway in circuit)"
+    icon: mdi:electric-switch
+    restore_mode: ALWAYS_OFF
+    lambda: 'return id(relay_on);'
+    turn_on_action:
+      - if:
+          condition:
+            lambda: 'return id(supply_in).has_state() && id(supply_in).state > 7.0f;'
+          then:
+            - lambda: |-
+                id(txerr_run) = 0;
+                id(relay_on) = true;
+            - output.turn_on: relay_drive
+            - light.turn_on: gw_led
+            - delay: 20ms           # let the contacts settle before forwarding
+            - lambda: |-
+                if (id(relay_on)) {
+                  id(in_circuit) = true;
+                  id(in_circuit_since_ms) = millis();
+                  id(gw_state) = 1;
+                }
+          else:
+            - lambda: 'id(gw_state) = 4;'
+            - logger.log:
+                level: WARN
+                format: "Relays refused: supply below 7 V"
+    turn_off_action:
+      - script.execute:
+          id: go_bypass
+          reason: 0
+
+  # HOLD AT HOME: HA owns this state (off at every boot). On = patch 0x080 toward Stay (rules at the top).
+  - platform: template
+    id: hold_at_home
+    name: "Hold at home"
+    icon: mdi:home-lock
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+  # Silence watchdog: drop to bypass if either side is silent for > 100 ms while in circuit.
+  # Leave OFF on the bench (only one side talks). Turn ON in Fred.
+  - platform: template
+    id: silence_watchdog
+    name: "Silence watchdog"
+    icon: mdi:timer-alert-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          if (!id(in_circuit)) return;
+          uint32_t now = millis();
+          if (id(supply_in).has_state() && id(supply_in).state < 6.0f) {
+            id(go_bypass)->execute(3);
+            return;
+          }
+          if (id(silence_watchdog).state && now - id(in_circuit_since_ms) > 500) {
+            if (now - id(last_rx_a_ms) > 100 || now - id(last_rx_b_ms) > 100) id(go_bypass)->execute(5);
+          }
+
+sensor:
+  - platform: adc
+    id: supply_in
+    name: "Supply in (+8V sense)"
+    pin: GPIO0                # D0
+    attenuation: 12db
+    update_interval: 500ms
+    accuracy_decimals: 2
+    unit_of_measurement: V
+    device_class: voltage
+    filters:
+      - multiply: 3.941       # (20k + 6k8) / 6k8
+      - sliding_window_moving_average:
+          window_size: 3
+          send_every: 1
+  - platform: template
+    name: "CAN A frames/s"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(frames_a); id(frames_a) = 0; return c / 10.0f;
+  - platform: template
+    name: "CAN B frames/s"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(frames_b); id(frames_b) = 0; return c / 10.0f;
+  - platform: template
+    name: "Forwarded A to B frames/s"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(fwd_ab); id(fwd_ab) = 0; return c / 10.0f;
+  - platform: template
+    name: "Forwarded B to A frames/s"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(fwd_ba); id(fwd_ba) = 0; return c / 10.0f;
+  - platform: template
+    name: "TX errors on A"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 10s
+    lambda: 'return id(txerr_a_total);'
+  - platform: template
+    name: "TX errors on B"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 10s
+    lambda: 'return id(txerr_b_total);'
+  - platform: template
+    name: "Patched 0x080 frames/s"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(patched); id(patched) = 0; return c / 10.0f;
+  - platform: template
+    name: "Display mode byte (0x080 b1)"
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 0.5
+    lambda: 'return id(disp_b1) < 0 ? NAN : (float) id(disp_b1);'
+  - platform: template
+    name: "Main ECU state (0x300 p06 b6)"
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 0.5
+    lambda: 'return id(main_state) < 0 ? NAN : (float) id(main_state);'
+  - platform: wifi_signal
+    name: "Gateway WiFi"
+    update_interval: 60s
+  - platform: uptime
+    name: "Gateway uptime"
+
+text_sensor:
+  - platform: template
+    name: "Hold status"
+    icon: mdi:home-lock
+    update_interval: 1s
+    lambda: |-
+      if (!id(hold_at_home).state) return {"Off"};
+      if (!id(in_circuit)) return {"Waiting: gateway not in circuit"};
+      if (millis() - id(patched_last_ms) < 500) return {"Holding"};
+      switch (id(hold_block)) {
+        case 1: return {"Blocked: cover open"};
+        case 2: return {"Blocked: stopped"};
+        case 3: return {"Blocked: test mode"};
+        case 4: return {"Blocked: PIN screen"};
+        case 5: return {"Blocked: service mode"};
+        default: return {"Waiting for display frames"};
+      }
+  - platform: template
+    name: "Fred mode (display)"
+    icon: mdi:robot-mower
+    update_interval: 2s
+    lambda: |-
+      int b = id(disp_b1);
+      if (b < 0) return {"Unknown"};
+      bool cover = (id(disp_b0) & 0x08) != 0;
+      if (cover || b == 0x00) return {"Cover open / stopped"};
+      if (b == 0x21) return {"Auto (in timer slot)"};
+      if (b == 0x24) return {"Auto (outside slot)"};
+      if (b == 0x02) return {"Home: stay / go home"};
+      if (b == 0x04) return {"Home: wait for timer"};
+      if (b == 0x11) return {"Manual"};
+      if (b == 0x48) return {"Test mode"};
+      char t[24]; snprintf(t, sizeof(t), "Other 0x%02X", b); return {t};
+  - platform: template
+    id: test_result
+    name: "Bench test result"
+    icon: mdi:test-tube
+    entity_category: diagnostic
+  - platform: template
+    name: "Gateway state"
+    icon: mdi:swap-horizontal
+    update_interval: 1s
+    lambda: |-
+      switch (id(gw_state)) {
+        case 1: return {"In circuit"};
+        case 2: return {"Bypass (TX errors)"};
+        case 3: return {"Bypass (supply low)"};
+        case 4: return {"Refused (supply low)"};
+        case 5: return {"Bypass (silence)"};
+        default: return {"Bypass"};
+      }
+
+button:
+  - platform: restart
+    name: "Restart gateway"
+    entity_category: config
+  # BENCH TEST ONLY: send 50 test frames (ID 0x7E0 / 0x7E1, 20 ms apart) from the gateway itself.
+  # Refused unless the supply is > 10 V, so it can never run inside Fred (his rail is 8.2 V).
+  - platform: template
+    name: "Bench test: send 50 frames on A (display side)"
+    icon: mdi:test-tube
+    entity_category: diagnostic
+    on_press:
+      - script.execute:
+          id: bench_burst
+          side: 0
+  - platform: template
+    name: "Bench test: send 50 frames on B (harness side)"
+    icon: mdi:test-tube
+    entity_category: diagnostic
+    on_press:
+      - script.execute:
+          id: bench_burst
+          side: 1
+
+# Controller health: false if ESPHome marked that canbus component FAILED at setup
+binary_sensor:
+  - platform: template
+    name: "Fred homing"
+    lambda: 'return id(f301_b6) >= 0 && (id(f301_b6) & 0x10) != 0;'
+  - platform: template
+    name: "Fred driving"
+    device_class: moving
+    lambda: 'return id(f301_b1) >= 0 && (id(f301_b1) & 0x04) != 0;'
+  - platform: template
+    name: "Fred service mode"
+    entity_category: diagnostic
+    lambda: 'return id(svc_mode);'
+  - platform: template
+    name: "CAN A controller OK"
+    entity_category: diagnostic
+    lambda: 'return !id(can_a)->is_failed();'
+  - platform: template
+    name: "CAN B controller OK"
+    entity_category: diagnostic
+    lambda: 'return !id(can_b)->is_failed();'

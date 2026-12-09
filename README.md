@@ -2,7 +2,7 @@
 
 **Make a "dumb" Honda Miimo HRM310 / HRM520 robot mower talk to Home Assistant, via its internal CAN bus and an ESP32 (ESPHome).**
 
-> ⚠️ **Status: work in progress.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). Transmitting works with a proper transceiver (see [Solved: our frames got rejected](#solved-our-frames-got-rejected)) — **but nothing sent from the service port changes what the mower does** (see [Why the service port can't control it](#why-the-service-port-cant-control-it)). Control is now being built as a **CAN gateway between the display and the main board** (see [The gateway](#the-gateway-dec-2026)). Parts ordered, Dec 2026.
+> ⚠️ **Status: work in progress — control works.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). Nothing sent from the service port changes what the mower does (see [Why the service port can't control it](#why-the-service-port-cant-control-it)), so control is done by a **CAN gateway between the display and the main board** — now **built, fitted and tested (Dec 2026): it sends the mower home from Home Assistant, even mid-mow, and it docks and charges.** One known issue (short comms errors from forwarding latency) is being fixed in the next firmware. Build and test notes: [`docs/gateway.md`](docs/gateway.md).
 >
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Honda. You modify your own mower at your own risk.
 
@@ -118,7 +118,7 @@ Display ── CAN A ── [ transceiver A ]── ESP32-C6 ──[ transceiver
 - **Default: transparent forwarding** in both directions.
 - **"Hold at home"** = on frames from display → main board, rewrite 0x080 to the Stay pattern. **"Go"** = stop rewriting, and the mower follows its own timers again. The gateway can only ever keep the mower home; it never synthesises Auto/Manual or touches STOP, cover, lift/tilt or test bits.
 - **Fail-safe:** two non-latching DPDT relays (Panasonic TQ2) wire the display straight to the harness whenever the gateway is unpowered, crashed or watchdogged — the mower is then 100 % stock.
-- **Hardware:** Seeed XIAO ESP32-C6 (it has **two** on-chip CAN controllers), 2 × NXP TJA1051T/3 transceivers (5 V bus side, 3.3 V logic via VIO — no level shifting), 120 Ω on each new segment, stripboard. Wi-Fi to Home Assistant; it also publishes every decoded status value.
+- **Hardware:** Seeed XIAO ESP32-C6 (it has **two** on-chip CAN controllers), 2 × NXP TJA1051T/3 transceivers (5 V bus side, 3.3 V logic via VIO — no level shifting), 120 Ω on each new segment, stripboard. Parts list, relay wiring and pin map in [`docs/gateway.md`](docs/gateway.md); firmware in [`esphome/miimo-gateway.yaml`](esphome/miimo-gateway.yaml). Wi-Fi to Home Assistant; it also publishes every decoded status value.
 - **Power:** from the display's own **+8 V supply**, which is switched (0 V when the mower is off), through a TRACO TSR 1-2450 to 5 V. Measured: the display rail comes from a switching regulator on the main board; it held **8.23 V with a 47 Ω (~175 mA) test load** plus the buzzer, regulator cold. So no battery tap, and zero drain when the mower is off.
 - **Installation:** inside the mower's own sealed electronics compartment under the keypad, so nothing has to leave the IPX4 seal. Only four wires are involved (see below).
 - Firmware rule: the mower powers itself off after an error, so the gateway treats every boot as a cold start — pass-through until Home Assistant says otherwise; no state kept in flash.
@@ -137,7 +137,12 @@ Display ── CAN A ── [ transceiver A ]── ESP32-C6 ──[ transceiver
 
 Termination measured: ~120 Ω inside the display, ~123 Ω looking into the harness. Meter both reds before cutting anything (pin 2 ≈ 8.2 V with the mower on, pin 1 ≈ 0.2 V).
 
-Whether the main board accepts a rewritten 0x080 without a cover-close edge is the big open question — the gateway is also the best tool we'll have for finding out. A schematic and build notes will follow once it's built and tested.
+### Results so far
+- **Forwarding:** display side 120 frames/s ↔ main board 152 frames/s, all forwarded, 0 TX errors; menus, PIN, fault history and the Help screen all normal through the gateway. Switching the relays in and out is clean.
+- **Hold at home works.** The main board obeys a rewritten 0x080 with no cover-close needed. Started off the dock in Auto → homing within 3 s. **Mid-mow → homing 3 s after switching hold on in Home Assistant → docked and charging.**
+- **Known issue:** with the gateway in circuit the display occasionally shows a brief display↔main comms error (sometimes logged as 3A071), during plain forwarding too. Almost certainly forwarding latency (frames forwarded from ESPHome's main loop, delayed by Wi-Fi). Firmware 4 moves forwarding to a dedicated high-priority task with counters to prove it.
+
+Full details: [`docs/gateway.md`](docs/gateway.md).
 
 ## Solved: our frames got rejected
 For two evenings **every frame we transmitted from the service port was destroyed near its end** — any ID (0x050, 0x080, 0x7DF), any payload, any timing. The ESP32 logged bit errors, ~245 µs into an 8-byte frame, then retried until bus-off.
@@ -158,7 +163,9 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 - [x] Get our own frames accepted on the bus (needs a real 5 V transceiver)
 - [x] Test control from the service port (diagnostics, RTR sweep, SDO probe, 0x080/0x090 injection, docked and mowing) — **no effect**: the display owns the mode
 - [x] Map the display connector, termination and power
-- [ ] **Build the display ↔ main board gateway** (parts ordered) — pass-through first, then "hold at home"
+- [x] **Build the display ↔ main board gateway** — stripboard, fitted, transparent forwarding proven
+- [x] **"Hold at home" from Home Assistant** — sends the mower home, even mid-mow; docks and charges
+- [ ] Gateway firmware 4: forwarding in a dedicated task (fix the brief comms errors), docked-hold pattern, decoded status sensors on the gateway
 - [ ] Home Assistant `lawn_mower` entity + weather-smart automation (come home in rain, decide when it's dry, cut before long wet spells)
 - [ ] Diagnostic (dealer-tool) protocol — still unknown
 - [ ] Later: odometry from the wheel-speed frames (+ a gyro) for a coverage map
