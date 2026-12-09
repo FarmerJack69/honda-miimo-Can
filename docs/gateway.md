@@ -4,6 +4,8 @@ A two-port CAN gateway that sits between the Miimo's display and its main board.
 
 **Status (Dec 2026):** built on stripboard, fitted in an HRM310 and tested. Forwarding works and "hold at home" sends the mower home, both when starting from off the dock and from mid-mow all the way onto the dock. One known issue, forwarding latency, is being fixed in the next firmware (see [Known issue](#known-issue-short-comms-errors)).
 
+![The finished gateway on stripboard: two relays (left), two TJA1051 transceivers on adapters (centre), XIAO ESP32-C6 (right). Leads: display CAN pair, harness CAN pair, +8 V / ground.](images/gateway-board.jpg)
+
 ## How it works
 
 ```

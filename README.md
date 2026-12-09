@@ -123,6 +123,10 @@ Display ── CAN A ── [ transceiver A ]── ESP32-C6 ──[ transceiver
 - **Installation:** inside the mower's own sealed electronics compartment under the keypad, so nothing has to leave the IPX4 seal. Only four wires are involved (see below).
 - Firmware rule: the mower powers itself off after an error, so the gateway treats every boot as a cold start — pass-through until Home Assistant says otherwise; no state kept in flash.
 
+<img src="docs/images/gateway-board.jpg" alt="The finished gateway on stripboard" width="420">
+
+_The finished gateway: relays (left), transceivers (centre), XIAO ESP32-C6 (right); display pair, harness pair, +8 V/ground leads._
+
 ### Display connector (8-way, 2.0 mm pitch)
 | Pin | Colour | Signal | Gateway |
 |---|---|---|---|
