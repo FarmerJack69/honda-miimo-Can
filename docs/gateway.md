@@ -95,6 +95,7 @@ Firmwares 1–5 never drove **GPIO3**, which enables the XIAO C6's antenna RF sw
 Firmware 6 also adds an "External antenna" switch (GPIO14 high = U.FL socket), remembered across boots, which falls back to the onboard antenna by itself if Wi-Fi has been down for 90 s on the external one. With GPIO3 fixed, an external antenna is optional extra margin. A/B test with a TE Connectivity 2118309 dual-band PCB antenna (3.7 dBi, U.FL) stuck inside the top shell, mower static in the same spot: onboard −57 to −61 dBm, **external −52 dBm**, back to onboard −57 to −60. About **+6 dB** on top of the GPIO3 fix (≈ +25–30 dB in total versus firmware 5).
 
 **At the dock** (the weakest spot, mower fully enclosed, external antenna): **−53 to −56 dBm**, against −86 to −93 dBm before. About 35 dB better, and well clear of trouble; no extra access point needed.
+**Furthest point of the garden** (signal through two external walls, internal stud walls and a fridge): **−67 to −69 dBm**. Fine everywhere.
 
 ## Still to do
 - Re-measure Wi-Fi at the dock and far lawn with GPIO3 fixed; optionally try an external U.FL antenna.

@@ -69,7 +69,9 @@ b1 0x20 = cover open, 0x02 = lifted. 0x081 and 0x3A0 b3 0x80 = warning active ("
 ### Where do the 3A0xx fault codes come from? (Dec 2026)
 The display shows and logs codes like 3A037 (outside loop) or 3A011 (lifted), but **no code number has been seen on the bus**. Switching on outside the boundary and entering the PIN set **0x081 and 0x3A0 b3 = 0x80** at the same instant, with 0x301 b1 toggling the buzzer bit (0x08) for the beeps — no 0x37 anywhere. Lifting the mower while it is idle only changes the raw lift switches (0x301 b2 0x04 / 0x0C) and raises no warning; the lift alarm only arms while the mower is active.
 
-Working conclusion: **the main board sends raw sensor states plus one general "warning active" flag, and the display derives the code itself** (the comms codes 3A031 / 3A071 are logged separately by each end). So a code can be reconstructed in Home Assistant from the warning flag plus whichever sensor is active. Still to capture while mowing: lifted, tilt, upside down, obstruction.
+Working conclusion: **the main board sends raw sensor states plus one general "warning active" flag, and the display derives the code itself** (the comms codes 3A031 / 3A071 are logged separately by each end). So a code can be reconstructed in Home Assistant from the warning flag plus whichever sensor is active. **Lifted off the dock (3A011 logged):** the mower was docked and charging (cover then opened with STOP), then lifted. 0x301 b2 went 0x0D → 0x0C (lift switches + bump bit). Eight seconds later the alarm fired: **0x081 and 0x3A0 b1 → 0x22** (the 0x02 "lifted" bit on top of 0x20 cover open), with the buzzer bit (0x301 b1 0x08) on steady, and screen ID 0x00. The warning flag (b3 0x80) did **not** come on. Setting it down cleared the lift switches and then the alarm, and 3A011 was in the fault log. So different warnings use different bits: outside loop = b3 0x80, lifted = b1 0x02. (The display briefly showed an obstruction message during the lift, so the bump bit may contribute.)
+
+Still to capture while mowing: tilt, upside down, obstruction.
 
 ## 0x321 — battery and charging
 | Bytes | Meaning |
