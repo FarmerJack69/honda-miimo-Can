@@ -112,6 +112,8 @@ actions:
             target: { entity_id: input_boolean.fred_ha_control }
 ```
 
+Since the [weather brain](weather-brain.md): two more triggers on `input_boolean.fred_hold_at_home_wanted` (off→on id `wanted_on`, on→off id `wanted_off`), and a manual hold (`hold_on`/`wanted_on`) also sets `input_select.fred_mode` to "Stay home today", a manual release (`hold_off`/`wanted_off`) to "Go out today". That stops the weather brain undoing a manual choice; both go back to Weather-smart at midnight.
+
 ## 3. Stand down after a gateway fault
 If the gateway drops itself to bypass because of TX errors or a silent bus, don't keep switching it back in. Turn HA control off (the mower stays stock) and leave a notification. Low-supply drops (the mower powering off) are not treated as faults.
 

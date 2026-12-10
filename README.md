@@ -173,8 +173,10 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 - [x] **"Hold at home" from Home Assistant** — sends the mower home, even mid-mow; docks and charges
 - [x] Gateway firmware 4/5: comms errors fixed, hold on the dock, decoded status sensors, raw-frame logging
 - [x] Home Assistant takes back control automatically after the mower restarts
-- [ ] External antenna; rebuild fault codes in HA
-- [ ] Home Assistant `lawn_mower` entity + weather-smart automation (come home in rain, decide when it's dry, cut before long wet spells)
+- [x] Wi-Fi: drive the XIAO C6's RF switch (GPIO3 low), optional external antenna
+- [x] **Weather-smart mowing, phase 1** (forecast only): stays home in rain, waits for the grass to dry, cuts before long wet spells, explains why — [docs/weather-brain.md](docs/weather-brain.md)
+- [ ] Weather phase 2: camera check of a wet patio via an image LLM, with calibration buttons; phase 3: rain sensor
+- [ ] Rebuild fault codes in HA; `lawn_mower` entity
 - [ ] Diagnostic (dealer-tool) protocol — still unknown
 - [ ] Later: odometry from the wheel-speed frames (+ a gyro) for a coverage map
 - [ ] Check other models (HRM300/500/3000)
