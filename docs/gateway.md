@@ -57,6 +57,8 @@ From the display's own **+8 V** (display connector pin 2), which the main board 
 ### Fitting
 The CAN pair is cut near the display connector and joined with lever connectors: display blue/green → K1 COM, harness blue/green → K2 COM and K1 NC. +8 V and ground are tapped the same way. The REPRO line, power-on line and stop signal are left alone. To go back to stock, join blue to blue and green to green. Everything stays inside the mower's sealed electronics area under the keypad. Wrap the board in Kapton or a plain plastic bag (not a metallised one, which kills Wi-Fi).
 
+**Access:** the keypad/display unit can be lifted out on its own to reach the gateway underneath. It's fiddlier, but you don't have to take the top shell off or disconnect the STOP (cover) switch. _Photo to follow._ Refit all six keypad screws afterwards so the seal is even. The external antenna, if fitted, is stuck inside the sealed enclosure, so nothing passes through the seal.
+
 ## Firmware
 [`esphome/miimo-gateway.yaml`](../esphome/miimo-gateway.yaml) (ESPHome, ESP-IDF):
 - Both buses in NORMAL mode (the gateway ACKs on both segments).
