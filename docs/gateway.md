@@ -88,7 +88,7 @@ Firmware 4 turned Wi-Fi power saving off, stopped Wi-Fi drop-outs from rebooting
 ## Wi-Fi — set GPIO3 low on the XIAO ESP32-C6!
 Firmwares 1–5 never drove **GPIO3**, which enables the XIAO C6's antenna RF switch. With the board bagged and fully enclosed under the keypad, the onboard antenna read −82 to −87 dBm in the garage (and −86 to −93 at the dock, with brief drop-outs at the far end of the lawn). Firmware 6 drives GPIO3 low at boot: **same spot, mower untouched, the onboard antenna went to −63 to −67 dBm, about 20 dB better.**
 
-Firmware 6 also adds an "External antenna" switch (GPIO14 high = U.FL socket), remembered across boots, which falls back to the onboard antenna by itself if Wi-Fi has been down for 90 s on the external one. With GPIO3 fixed, an external antenna is optional extra margin.
+Firmware 6 also adds an "External antenna" switch (GPIO14 high = U.FL socket), remembered across boots, which falls back to the onboard antenna by itself if Wi-Fi has been down for 90 s on the external one. With GPIO3 fixed, an external antenna is optional extra margin. A/B test with a TE Connectivity 2118309 dual-band PCB antenna (3.7 dBi, U.FL) stuck inside the top shell, mower static in the same spot: onboard −57 to −61 dBm, **external −52 dBm**, back to onboard −57 to −60. About **+6 dB** on top of the GPIO3 fix (≈ +25–30 dB in total versus firmware 5).
 
 ## Still to do
 - Re-measure Wi-Fi at the dock and far lawn with GPIO3 fixed; optionally try an external U.FL antenna.
