@@ -2,6 +2,8 @@
 
 Home Assistant decides whether the mower should stay on its dock because of the weather, and explains why in plain English (in the style of Predbat). It only ever turns the remembered hold on or off (`input_boolean.fred_hold_at_home_wanted`); the "apply HA control" automation in [home-assistant.md](home-assistant.md) does the rest, and only while HA control is on. The mower's own work timer stays in charge of *when* it may mow; HA only says "not now, it's wet".
 
+<img src="images/dashboard-kiosk.jpg" alt="Fred's page on a kitchen wall kiosk" width="420">
+
 ## How it decides
 Every 5 minutes, and whenever an input changes:
 

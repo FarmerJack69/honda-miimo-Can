@@ -17,6 +17,8 @@ A **daily limit** (default 8) caps the number of AI calls; in practice it's one 
 
 A **"Look now"** button runs a test check that only reports what the camera sees; it never changes the plan.
 
+The camera section on our kiosk (live picture, last look, feedback buttons) is at the bottom of the screenshot in the [README](../README.md#home-assistant).
+
 ## Calibration buttons (work without the camera too)
 - **Grass was actually wet** – the mower went out too soon. Pressed before 13:00 it moves both morning-dew start times 15 min later; after 13:00 it adds one step (0.5 h) to the base drying time.
 - **Was fine to mow** – it was held for nothing. The same, the other way.

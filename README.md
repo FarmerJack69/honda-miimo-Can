@@ -67,6 +67,10 @@ Full details: [`docs/gateway.md`](docs/gateway.md).
 - **Weather brain** (forecast only, no extra hardware): modes (Weather-smart, Stay home today, Go out today, Stay home, Follow his timer, Hibernating), drying model, sliding morning-dew start, Predbat-style written plan and a 12-hour timeline published as an MQTT sensor — [`docs/weather-brain.md`](docs/weather-brain.md).
 - **Camera check (optional)** and "grass was wet / was fine" calibration buttons — [`docs/camera-check.md`](docs/camera-check.md).
 
+<img src="docs/images/dashboard-kiosk.jpg" alt="Fred's page on a kitchen wall kiosk" width="420"> <img src="docs/images/dashboard-settings.jpg" alt="Fred settings page" width="420">
+
+_Our kitchen kiosk (21.5" portrait): the plan in plain English, a 12-hour wet/drying/dry strip, the next few days, modes, stats and the camera check — and the settings page behind it. Photographed off the screen, the night it was built._
+
 ## Decoded frames
 Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
 
