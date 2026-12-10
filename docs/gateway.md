@@ -2,7 +2,7 @@
 
 A two-port CAN gateway that sits between the Miimo's display and its main board. It forwards everything both ways, and on request rewrites one frame so the mower goes home and stays there. When it's unpowered, crashed or switched off, two relays wire the display straight back to the harness, so the mower is completely stock.
 
-**Status (Dec 2026):** built on stripboard, fitted in an HRM310 and tested. Forwarding works and "hold at home" sends the mower home, both when starting from off the dock and from mid-mow all the way onto the dock. One known issue, forwarding latency, is being fixed in the next firmware (see [Known issue](#known-issue-short-comms-errors)).
+**Status (Dec 2026):** built on stripboard, fitted in an HRM310 and tested over a full cycle. Forwarding works, and "hold at home" from Home Assistant keeps the mower on the dock, sends it home from mid-mow, and releasing it sends the mower back out. The short comms errors seen with firmware 3 have not come back since firmware 4 (see [Comms errors](#comms-errors-fixed-in-firmware-4)). Home Assistant takes back control automatically after the mower is restarted (see [`home-assistant.md`](home-assistant.md)).
 
 ![The finished gateway on stripboard: two relays (left), two TJA1051 transceivers on adapters (centre), XIAO ESP32-C6 (right). Leads: display CAN pair, harness CAN pair, +8 V / ground.](images/gateway-board.jpg)
 
@@ -61,7 +61,9 @@ The CAN pair is cut near the display connector and joined with lever connectors:
 [`esphome/miimo-gateway.yaml`](../esphome/miimo-gateway.yaml) (ESPHome, ESP-IDF):
 - Both buses in NORMAL mode (the gateway ACKs on both segments).
 - Relays are refused below 7 V. It drops to bypass if the supply falls below 6 V, after 20 consecutive TX failures (then reboots to clear a stuck resend), or, if the optional silence watchdog is on, when either side goes quiet for more than 100 ms.
-- Home Assistant entities: relays switch, hold at home switch, hold status, gateway state, frames/s each side, forwarded frames/s, TX errors, patched frames/s, display mode byte, homing / driving / service-mode flags, supply voltage, Wi-Fi.
+- Wi-Fi power saving off, and **no reboot on a long Wi-Fi or Home Assistant drop-out** (`reboot_timeout: 0s`), so a weak signal at the far end of the garden never drops the relays or the hold.
+- Home Assistant entities: relays switch, hold at home switch, hold status, gateway state, frames/s each side, forwarded frames/s, TX errors, patched frames/s, display mode byte, screen (decoded), mode (decoded), homing / driving / on dock / charging / service-mode flags, battery %, voltage, current, dock voltage, supply voltage, Wi-Fi.
+- Diagnostics: main-loop gap and display-frame gap (worst per 10 s), late display frames (> 30 ms), and raw 0x080 / 0x081 / 0x300 p06 / 0x301 / 0x3A0 frames published on change (0x080's key-code byte is never published, so a typed PIN can't leak).
 - Bench-only test buttons (refused below 10 V, so they can never fire inside the mower).
 - **Switch to bypass before any OTA update.** Flashing while in circuit drops the relays mid-traffic and logs a fault.
 
@@ -70,24 +72,24 @@ The CAN pair is cut near the display connector and joined with lever connectors:
 2. **In the mower, forwarding only:** display side 120 frames/s ↔ main board side 152 frames/s, all forwarded, 0 TX errors. Menus, PIN, fault history and the Help screen (which fetches the main board's version through the gateway) all normal. Switching the relays in caused no errors. Power cycling is clean: the relays drop at power-off and it boots in bypass.
 3. **Hold, cover open:** reports "Blocked: cover open" and patches nothing. ✅
 4. **Hold, started off the dock in Auto:** within 3 s the main board went from driving to homing, and the display then showed "Homing". ✅
-5. **Hold, mid-mow:** mowing in Auto, hold switched on from HA → homing 3 s later → docked and charging about a minute later. ✅ (The blades spun for about a second at the switch-over, and there were two beeps on docking. Still to check whether a normal Home press does the same.)
+5. **Hold, mid-mow:** mowing in Auto, hold switched on from HA → homing 3 s later → docked and charging about a minute later. ✅ The blades run for about a second at the switch-over (Auto had started them; homing stops them) and the quick double beep on docking is the mower's normal charge-start sound.
+6. **Hold on the dock (firmware 4):** docked and charging in Auto inside a timer slot, hold on. It finished charging and **stayed on the dock** (normally it would leave). No special "docked" pattern needed. ✅
+7. **Release:** hold off → driving 16 s later and mowing. Releasing the hold is how you send it back out. ✅
+8. **Mowing through the gateway:** 3½ min plain forwarding, then hold → homed (it missed the dock once and found it on the second lap, which looks like a normal miss) → docked and charging. ✅
+9. **About an hour in circuit** (menus, timer edits, PIN, docked hold, release, mowing, homing, docking, power-off): **no new entries in the fault log**, 0 TX errors, never dropped to bypass.
 
-So **the main board obeys a rewritten 0x080**, with no cover-close needed. That was the big open question.
+So **the main board obeys a rewritten 0x080**, with no cover-close needed, on and off the dock.
 
-## Known issue: short comms errors
-With the gateway in circuit, the display occasionally shows a short display ↔ main board comms error, sometimes logged as **3A071**. It happens with plain forwarding as well as with hold on, and never with the gateway in bypass. TX errors stay at 0, so the wiring is fine; it's timing.
+## Comms errors (fixed in firmware 4)
+With firmware 3 in circuit the display occasionally showed a short display ↔ main board comms error, twice logged as **3A071**, during plain forwarding as well as with hold on. TX errors stayed at 0, so it was timing, not wiring.
 
-The cause is very likely latency. Firmware 3 forwards frames from ESPHome's main loop on a single-core chip that also runs Wi-Fi and the HA API. Now and then a frame is held up for tens of milliseconds, or lost when the receive queue overflows, and the 20 ms display ↔ main board exchange notices. A bigger buffer alone wouldn't fix it: it stops frames being lost but delivers them late in a burst.
+Firmware 4 turned Wi-Fi power saving off, stopped Wi-Fi drop-outs from rebooting the gateway, deepened the receive queues and added latency meters. Since then: no comms errors in about an hour in circuit. The meters showed the gateway's own loop staying at ~21 ms throughout; the few late display frames (up to ~42 ms) came from **the display itself pausing**, e.g. while it saves a timer edit, not from the gateway. A dedicated forwarding task wasn't needed.
 
-**Firmware 4 plan:**
-- forward from a dedicated high-priority task straight off the CAN driver, ahead of Wi-Fi;
-- small receive and send queues as a safety net;
-- Wi-Fi power saving off;
-- fewer HA updates;
-- counters for dropped frames, maximum forwarding delay and queue high-water marks, to prove it.
+## Wi-Fi
+With the board bagged and fully enclosed under the keypad (the final fit), the onboard antenna gives about −74 dBm at best on the lawn and −86 to −93 dBm at the dock. There were brief (sub-second) drop-outs at the far end of the garden; the gateway rides through them and keeps the hold. Next: try the XIAO's U.FL socket with a flexible 2.4 GHz antenna (GPIO3 low + GPIO14 high selects it).
 
 ## Still to do
-- Firmware 4 (latency, above).
-- Docked hold: on the dock the display uses a different waiting mode, so match the genuine on-dock Stay frames instead of 0x02.
-- Decoded status sensors (battery, state, mode, cover, errors) on the gateway itself.
-- Lid-closed Wi-Fi check, then a permanent fit.
+- External antenna (switchable from HA, with automatic fall-back to the onboard one).
+- Fault codes: capture lifted / tilt / obstruction while mowing and rebuild the 3A0xx code in HA (see [`can-decode.md`](can-decode.md)).
+- Weather-smart automations on top of the hold helper.
+- Conformal coat and a proper PCB after a season on the stripboard.

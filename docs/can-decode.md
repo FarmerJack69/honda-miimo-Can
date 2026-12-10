@@ -38,9 +38,11 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 ## 0x300 page 06, b6 — display screen / state ID
 | Value | Seen when |
 |---|---|
-| 0x00 | Stopped / error |
-| 0x02 | Docked, waiting for next timer |
+| 0x00 | Stopped / error — **also shown on the PIN screen** |
+| 0x02 | Waiting for next timer (seen in the garage too, so not "docked") |
 | 0x06 | Mowing |
+| 0x07 | **Homing** (incl. homing triggered by the gateway's hold) |
+| 0x09 | ~0.6 s as the charge contacts make |
 | 0x0A | Waiting to charge to 100 % (Auto) |
 | 0x0D | Auto, outside timer slot |
 | 0x13 | Menu / Home options |
@@ -57,12 +59,17 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 | Homing | `02 05 … 1x 00` | drive, no blade | 0x10 homing |
 | Docked, charging | `82 11 … 21 00` | 0x10 | 0x20 charging |
 | Cover open / STOP | `02 C1 … 01 00` | 0xC0 | 0x01 |
-- b0 bit 0x80 = on dock / charging.
+- b0 bit 0x80 = **charging** (it clears when charging finishes even though the mower is still on the contacts). For "on dock" use the dock voltage in 0x321 (> ~20 V).
 - **b2** = bump sensor (0x01 / 0x03) or lift sensor (0x0C). **b7** = event: 0x02 collision, 0x01 lift.
 - Lifting with the cover open only sets b2 = 0x0C (no lift event, no alarm). The lift alarm only arms while active.
 
 ## 0x081 / 0x090 / 0x3A0
 b1 0x20 = cover open, 0x02 = lifted. 0x081 and 0x3A0 b3 0x80 = warning active ("Outside loop", "Mower lifted").
+
+### Where do the 3A0xx fault codes come from? (Dec 2026)
+The display shows and logs codes like 3A037 (outside loop) or 3A011 (lifted), but **no code number has been seen on the bus**. Switching on outside the boundary and entering the PIN set **0x081 and 0x3A0 b3 = 0x80** at the same instant, with 0x301 b1 toggling the buzzer bit (0x08) for the beeps — no 0x37 anywhere. Lifting the mower while it is idle only changes the raw lift switches (0x301 b2 0x04 / 0x0C) and raises no warning; the lift alarm only arms while the mower is active.
+
+Working conclusion: **the main board sends raw sensor states plus one general "warning active" flag, and the display derives the code itself** (the comms codes 3A031 / 3A071 are logged separately by each end). So a code can be reconstructed in Home Assistant from the warning flag plus whichever sensor is active. Still to capture while mowing: lifted, tilt, upside down, obstruction.
 
 ## 0x321 — battery and charging
 | Bytes | Meaning |

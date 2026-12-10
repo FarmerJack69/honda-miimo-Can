@@ -2,7 +2,7 @@
 
 **Make a "dumb" Honda Miimo HRM310 / HRM520 robot mower talk to Home Assistant, via its internal CAN bus and an ESP32 (ESPHome).**
 
-> ⚠️ **Status: work in progress — control works.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). Nothing sent from the service port changes what the mower does (see [Why the service port can't control it](#why-the-service-port-cant-control-it)), so control is done by a **CAN gateway between the display and the main board** — now **built, fitted and tested (Dec 2026): it sends the mower home from Home Assistant, even mid-mow, and it docks and charges.** One known issue (short comms errors from forwarding latency) is being fixed in the next firmware. Build and test notes: [`docs/gateway.md`](docs/gateway.md).
+> ⚠️ **Status: work in progress — control works.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). Nothing sent from the service port changes what the mower does (see [Why the service port can't control it](#why-the-service-port-cant-control-it)), so control is done by a **CAN gateway between the display and the main board** — now **built, fitted and tested over a full cycle (Dec 2026): Home Assistant keeps the mower on the dock, sends it home mid-mow, and releasing the hold sends it back out.** No comms errors since firmware 4, and Home Assistant takes back control automatically after the mower is restarted. Build and test notes: [`docs/gateway.md`](docs/gateway.md); Home Assistant automations: [`docs/home-assistant.md`](docs/home-assistant.md).
 >
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Honda. You modify your own mower at your own risk.
 
@@ -144,7 +144,9 @@ Termination measured: ~120 Ω inside the display, ~123 Ω looking into the harne
 ### Results so far
 - **Forwarding:** display side 120 frames/s ↔ main board 152 frames/s, all forwarded, 0 TX errors; menus, PIN, fault history and the Help screen all normal through the gateway. Switching the relays in and out is clean.
 - **Hold at home works.** The main board obeys a rewritten 0x080 with no cover-close needed. Started off the dock in Auto → homing within 3 s. **Mid-mow → homing 3 s after switching hold on in Home Assistant → docked and charging.**
-- **Known issue:** with the gateway in circuit the display occasionally shows a brief display↔main comms error (sometimes logged as 3A071), during plain forwarding too. Almost certainly forwarding latency (frames forwarded from ESPHome's main loop, delayed by Wi-Fi). Firmware 4 moves forwarding to a dedicated high-priority task with counters to prove it.
+- **Hold on the dock works** (it stays put after charging even inside a timer slot), and **releasing hold sends it back out**.
+- **Comms errors fixed in firmware 4** (Wi-Fi power saving off, no reboot on Wi-Fi drop-outs): about an hour in circuit with nothing new in the fault log. The occasional late display frame turned out to be the display itself pausing.
+- **Fault codes** (3A0xx) aren't sent as numbers: the main board sends raw sensor states plus one "warning active" flag, and the display works out the code. See [`docs/can-decode.md`](docs/can-decode.md).
 
 Full details: [`docs/gateway.md`](docs/gateway.md).
 
@@ -169,7 +171,9 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 - [x] Map the display connector, termination and power
 - [x] **Build the display ↔ main board gateway** — stripboard, fitted, transparent forwarding proven
 - [x] **"Hold at home" from Home Assistant** — sends the mower home, even mid-mow; docks and charges
-- [ ] Gateway firmware 4: forwarding in a dedicated task (fix the brief comms errors), docked-hold pattern, decoded status sensors on the gateway
+- [x] Gateway firmware 4/5: comms errors fixed, hold on the dock, decoded status sensors, raw-frame logging
+- [x] Home Assistant takes back control automatically after the mower restarts
+- [ ] External antenna; rebuild fault codes in HA
 - [ ] Home Assistant `lawn_mower` entity + weather-smart automation (come home in rain, decide when it's dry, cut before long wet spells)
 - [ ] Diagnostic (dealer-tool) protocol — still unknown
 - [ ] Later: odometry from the wheel-speed frames (+ a gyro) for a coverage map

@@ -1,25 +1,38 @@
 # Board: Seeed Studio XIAO ESP32C6 (Seeed Studio)
 # Definition: definitions/boards/seeed_xiao_esp32c6/manifest.yaml
 #
-# Miimo gateway - FIRMWARE 3 (9 Dec 2026): transparent forwarding both ways + HOLD AT HOME patch.
+# Miimo gateway - FIRMWARE 5 (10 Dec 2026): firmware 4 + raw logging of the warning/event frames to find
+#   where the 3A0xx fault codes come from (0x081, 0x3A0, 0x301 full 8 bytes, publish on change),
+#   screen labels fixed (0x02 = waiting for timer, 0x07 = homing), 'on dock' from dock voltage,
+#   0x090 gap meter removed (0x090 is not periodic).
+# FW4 (kept):
+#   - Wi-Fi power save OFF (radio sleep was the prime suspect for forwarding stalls -> 3A071).
+#   - Wi-Fi and API reboot_timeout 0s: a long Wi-Fi drop out on the lawn must NOT reboot the gateway
+#     (a reboot drops the relays mid-traffic = comms fault, and turns Hold off).
+#   - RX queues 64 deep on both buses, so a short main-loop stall queues frames instead of losing them.
+#   - Latency counters: max main-loop gap, max gap between 0x080 frames (A),
+#     late-frame totals (gap > 30 ms) since boot. Match these against the fault log times.
+#   - 0x300 p06 b6 (screen ID) now read on side A (the display sends it) as well as B.
+#   - Decoded status: on dock, charging, battery V / % / current, dock input V (0x301, 0x321).
+#   - Raw "Display 0x080 b0-b6" and "Display 0x300 p06" text sensors (publish on change only).
+#     0x080 b7 (key code) is never exposed (PIN privacy).
+#   Hold logic itself is UNCHANGED from firmware 3.
 # HOLD AT HOME (switch, off at boot; HA owns the state): in display->main frames ID 0x080 only, replace
 #   b1..b6 with the genuine Stay pattern 02 03 3A 00 00 00 (keep b0 = UI/cover flags, b7 = key code).
 #   Never patches when: cover not closed (b0 & 0x7F != 0x01), b1 == 0x00 (stopped) or 0x48 (test mode),
 #   b2 == 0x02 (PIN screen), or the main ECU reports service mode (0x301 b7 & 0x80). Never touches any other ID.
 #   Only ever patches TOWARDS Stay; turning it off = Fred's own mode again.
-# Hardware: see docs/gateway.md (stripboard, XIAO ESP32-C6, 2x TJA1051T/3, 2x TQ2-4.5V bypass relays).
+# Board: Fred gateway stripboard (draft 1, as built 9 Dec). XIAO at columns 27/33, USB to the row-Y edge.
 # Both buses NORMAL mode (the gateway ACKs on both segments). Every standard (11-bit) frame received on
-# one side is re-sent unchanged on the other, but ONLY while the relays are in ("in circuit").
+# one side is re-sent on the other (only 0x080 can be patched, see above), ONLY while the relays are in.
 # 2b: bench-test buttons send 50 frames from the gateway on A or B (refused below 10 V supply).
 # 2c: Restart button; after a TX-error drop to bypass the gateway reboots itself (clears any stuck resend).
 # Relays: off at boot (R6 + ALWAYS_OFF). Turned on from HA only if the supply is > 7 V.
 #   Drop to bypass on: HA off, supply < 6 V, 20 consecutive TX failures on either side (then reboot after 3 s),
 #   optional silence watchdog (off by default - on the bench only one side talks).
+# RULE: switch to bypass (relays off) BEFORE any OTA flash.
 # Note: in bypass the transceivers are behind the relays' NO contacts and hear nothing, so the
-#   switch-in cannot be timed to a frame gap. In testing the switch-in caused no errors.
-# KNOWN ISSUE (firmware 3): frames are forwarded from the ESPHome main loop. Wi-Fi/API activity can
-#   delay a frame long enough for the display to show a short comms error (3A071, sometimes logged).
-#   Firmware 4 moves forwarding into a dedicated high-priority task. Switch to bypass before any OTA.
+#   switch-in cannot be timed to a frame gap. Expect a one-off disturbance at switch-in.
 # Pins (XIAO -> GPIO):
 #   CAN A (display side):   RX D7 = GPIO17, TX D10 = GPIO18
 #   CAN B (main ECU side):  RX D5 = GPIO23, TX D8  = GPIO19
@@ -48,6 +61,7 @@ logger:
   level: INFO
 
 api:
+  reboot_timeout: 0s          # FW4: never reboot just because HA is unreachable
   encryption:
     key: !secret api_encryption_key
 
@@ -57,6 +71,8 @@ ota:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  power_save_mode: none       # FW4: no radio sleep -> fewer main-loop stalls
+  reboot_timeout: 0s          # FW4: never reboot on a long Wi-Fi drop out
   ap:
     ssid: Miimo Gateway Fallback Hotspot
     password: !secret fallback_ap_password
@@ -127,7 +143,13 @@ globals:
   - id: svc_mode
     type: bool
     initial_value: 'false'
-  - id: main_state             # 0x300 page 06 b6 from the main ECU
+  - id: main_state             # 0x300 page 06 b6 as seen on side B
+    type: int
+    initial_value: '-1'
+  - id: disp_screen            # FW4: 0x300 page 06 b6 as seen on side A (display)
+    type: int
+    initial_value: '-1'
+  - id: f301_b0
     type: int
     initial_value: '-1'
   - id: f301_b1
@@ -136,6 +158,52 @@ globals:
   - id: f301_b6
     type: int
     initial_value: '-1'
+  # FW4: battery / dock (0x321)
+  - id: batt_cv                # battery volts x100
+    type: int
+    initial_value: '-1'
+  - id: batt_i                 # current, ~x10 mA (signed)
+    type: int
+    initial_value: '-32768'
+  - id: batt_pct
+    type: int
+    initial_value: '-1'
+  - id: dock_cv                # dock input volts x100
+    type: int
+    initial_value: '-1'
+  # FW4: raw frames for decoding the docked Stay (b7 never stored)
+  - id: raw080                 # 0x080 b0..b6 packed, b0 in the top byte
+    type: uint64_t
+    initial_value: '0'
+  - id: raw300p06              # 0x300 page 06 b0..b7 from side A
+    type: uint64_t
+    initial_value: '0'
+  # FW4: latency measurement (micros)
+  - id: last_080_us
+    type: uint32_t
+    initial_value: '0'
+  - id: max_gap_080_us         # worst gap in the current 10 s window
+    type: uint32_t
+    initial_value: '0'
+  - id: late_080_total         # gaps > 30 ms since boot (in circuit only)
+    type: uint32_t
+    initial_value: '0'
+  # FW5: raw warning/event frames (all 8 bytes), 0 = not seen yet
+  - id: raw081
+    type: uint64_t
+    initial_value: '0'
+  - id: raw3a0
+    type: uint64_t
+    initial_value: '0'
+  - id: raw301
+    type: uint64_t
+    initial_value: '0'
+  - id: last_tick_us           # main-loop stall: gap between 20 ms interval ticks
+    type: uint32_t
+    initial_value: '0'
+  - id: max_loop_gap_us
+    type: uint32_t
+    initial_value: '0'
 
 canbus:
   - platform: esp32_can
@@ -145,6 +213,7 @@ canbus:
     can_id: 0x7FE
     bit_rate: 500kbps
     mode: NORMAL
+    rx_queue_len: 64          # FW4
     on_frame:
       - can_id: 0
         can_id_mask: 0
@@ -154,6 +223,17 @@ canbus:
               id(last_rx_a_ms) = millis();
               std::vector<uint8_t> out = x;
               if (can_id == 0x080 && x.size() == 8 && !remote_transmission_request) {
+                // FW4 latency: gap between consecutive 0x080 frames as processed
+                uint32_t now_us = micros();
+                if (id(in_circuit) && millis() - id(in_circuit_since_ms) > 500 && id(last_080_us) != 0) {
+                  uint32_t g = now_us - id(last_080_us);
+                  if (g > id(max_gap_080_us)) id(max_gap_080_us) = g;
+                  if (g > 30000) id(late_080_total)++;
+                }
+                id(last_080_us) = now_us;
+                uint64_t r = 0;
+                for (int i = 0; i < 7; i++) r = (r << 8) | x[i];
+                id(raw080) = r;
                 id(disp_b0) = x[0]; id(disp_b1) = x[1];
                 if (id(hold_at_home).state && id(in_circuit)) {
                   int blk = 0;
@@ -170,6 +250,19 @@ canbus:
                 } else {
                   id(hold_block) = 0;
                 }
+              }
+              if (x.size() == 8 && (can_id == 0x081 || can_id == 0x3A0 || can_id == 0x301)) {
+                uint64_t r = 0;   // FW5: capture whichever side these come from
+                for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
+                if (can_id == 0x081) id(raw081) = r;
+                else if (can_id == 0x3A0) id(raw3a0) = r;
+                else id(raw301) = r;
+              }
+              if (can_id == 0x300 && x.size() == 8 && x[0] == 0x06) {
+                id(disp_screen) = x[6];
+                uint64_t r = 0;
+                for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
+                id(raw300p06) = r;
               }
               if (!id(in_circuit)) return;
               auto err = id(can_b)->send_data(can_id, false, remote_transmission_request, out);
@@ -188,6 +281,7 @@ canbus:
     can_id: 0x7FD
     bit_rate: 500kbps
     mode: NORMAL
+    rx_queue_len: 64          # FW4
     on_frame:
       - can_id: 0
         can_id_mask: 0
@@ -195,9 +289,22 @@ canbus:
           - lambda: |-
               id(frames_b)++;
               id(last_rx_b_ms) = millis();
+              if (x.size() == 8 && (can_id == 0x081 || can_id == 0x3A0 || can_id == 0x301)) {
+                uint64_t r = 0;
+                for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
+                if (can_id == 0x081) id(raw081) = r;
+                else if (can_id == 0x3A0) id(raw3a0) = r;
+                else id(raw301) = r;
+              }
               if (can_id == 0x301 && x.size() == 8) {
                 id(svc_mode) = (x[7] & 0x80) != 0;
-                id(f301_b1) = x[1]; id(f301_b6) = x[6];
+                id(f301_b0) = x[0]; id(f301_b1) = x[1]; id(f301_b6) = x[6];
+              }
+              if (can_id == 0x321 && x.size() == 8) {
+                id(batt_cv) = (x[1] << 8) | x[2];
+                id(batt_i) = (int16_t) ((x[3] << 8) | x[4]);
+                id(batt_pct) = x[5];
+                id(dock_cv) = (x[6] << 8) | x[7];
               }
               if (can_id == 0x300 && x.size() >= 7 && x[0] == 0x06) id(main_state) = x[6];
               if (!id(in_circuit)) return;
@@ -332,6 +439,13 @@ interval:
   - interval: 20ms
     then:
       - lambda: |-
+          // FW4: main-loop stall meter (should be ~20 ms; anything much bigger = loop blocked)
+          uint32_t t = micros();
+          if (id(last_tick_us) != 0) {
+            uint32_t g = t - id(last_tick_us);
+            if (g > id(max_loop_gap_us)) id(max_loop_gap_us) = g;
+          }
+          id(last_tick_us) = t;
           if (!id(in_circuit)) return;
           uint32_t now = millis();
           if (id(supply_in).has_state() && id(supply_in).state < 6.0f) {
@@ -340,6 +454,39 @@ interval:
           }
           if (id(silence_watchdog).state && now - id(in_circuit_since_ms) > 500) {
             if (now - id(last_rx_a_ms) > 100 || now - id(last_rx_b_ms) > 100) id(go_bypass)->execute(5);
+          }
+  # FW4/FW5: raw-frame text sensors, published only when they change
+  - interval: 200ms
+    then:
+      - lambda: |-
+          char b[40];
+          uint64_t r = id(raw080);
+          if (r != 0) {
+            snprintf(b, sizeof(b), "%02X %02X %02X %02X %02X %02X %02X",
+              (unsigned) ((r >> 48) & 0xFF), (unsigned) ((r >> 40) & 0xFF), (unsigned) ((r >> 32) & 0xFF),
+              (unsigned) ((r >> 24) & 0xFF), (unsigned) ((r >> 16) & 0xFF), (unsigned) ((r >> 8) & 0xFF),
+              (unsigned) (r & 0xFF));
+            if (id(raw080_txt).state != b) id(raw080_txt).publish_state(b);
+          }
+          auto pub8 = [&](uint64_t v, text_sensor::TextSensor *t) {
+            if (v == 0) return;
+            char c[32];
+            snprintf(c, sizeof(c), "%02X %02X %02X %02X %02X %02X %02X %02X",
+              (unsigned) ((v >> 56) & 0xFF), (unsigned) ((v >> 48) & 0xFF), (unsigned) ((v >> 40) & 0xFF),
+              (unsigned) ((v >> 32) & 0xFF), (unsigned) ((v >> 24) & 0xFF), (unsigned) ((v >> 16) & 0xFF),
+              (unsigned) ((v >> 8) & 0xFF), (unsigned) (v & 0xFF));
+            if (t->state != c) t->publish_state(c);
+          };
+          pub8(id(raw081), id(raw081_txt));
+          pub8(id(raw3a0), id(raw3a0_txt));
+          pub8(id(raw301), id(raw301_txt));
+          r = id(raw300p06);
+          if (r != 0) {
+            snprintf(b, sizeof(b), "%02X %02X %02X %02X %02X %02X %02X %02X",
+              (unsigned) ((r >> 56) & 0xFF), (unsigned) ((r >> 48) & 0xFF), (unsigned) ((r >> 40) & 0xFF),
+              (unsigned) ((r >> 32) & 0xFF), (unsigned) ((r >> 24) & 0xFF), (unsigned) ((r >> 16) & 0xFF),
+              (unsigned) ((r >> 8) & 0xFF), (unsigned) (r & 0xFF));
+            if (id(raw300_txt).state != b) id(raw300_txt).publish_state(b);
           }
 
 sensor:
@@ -415,6 +562,66 @@ sensor:
     filters:
       - delta: 0.5
     lambda: 'return id(main_state) < 0 ? NAN : (float) id(main_state);'
+  - platform: template
+    name: "Display screen ID (0x300 p06 b6)"
+    accuracy_decimals: 0
+    update_interval: 1s
+    filters:
+      - delta: 0.5
+    lambda: 'return id(disp_screen) < 0 ? NAN : (float) id(disp_screen);'
+  # FW4 latency (worst value in each 10 s window, ms) + late-frame totals since boot
+  - platform: template
+    name: "Max loop gap (10 s)"
+    entity_category: diagnostic
+    unit_of_measurement: ms
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t v = id(max_loop_gap_us); id(max_loop_gap_us) = 0; return v / 1000.0f;
+  - platform: template
+    name: "Max 0x080 gap (10 s)"
+    entity_category: diagnostic
+    unit_of_measurement: ms
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t v = id(max_gap_080_us); id(max_gap_080_us) = 0; return v / 1000.0f;
+  - platform: template
+    name: "Late 0x080 frames"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: 'return id(late_080_total);'
+  # FW4 decoded battery / dock (0x321)
+  - platform: template
+    name: "Battery voltage"
+    device_class: voltage
+    unit_of_measurement: V
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: 'return id(batt_cv) < 0 ? NAN : id(batt_cv) / 100.0f;'
+  - platform: template
+    name: "Battery"
+    device_class: battery
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: 'return id(batt_pct) < 0 ? NAN : (float) id(batt_pct);'
+  - platform: template
+    name: "Battery current"
+    device_class: current
+    unit_of_measurement: A
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: 'return id(batt_i) == -32768 ? NAN : id(batt_i) / 100.0f;'
+  - platform: template
+    name: "Dock input voltage"
+    device_class: voltage
+    unit_of_measurement: V
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: 'return id(dock_cv) < 0 ? NAN : id(dock_cv) / 100.0f;'
   - platform: wifi_signal
     name: "Gateway WiFi"
     update_interval: 60s
@@ -454,6 +661,51 @@ text_sensor:
       if (b == 0x11) return {"Manual"};
       if (b == 0x48) return {"Test mode"};
       char t[24]; snprintf(t, sizeof(t), "Other 0x%02X", b); return {t};
+  - platform: template
+    name: "Fred screen (display)"
+    icon: mdi:monitor
+    update_interval: 1s
+    lambda: |-
+      int s = id(disp_screen);
+      switch (s) {
+        case -1: return {"Unknown"};
+        case 0x00: return {"Stopped / error"};
+        case 0x02: return {"Waiting for timer"};
+        case 0x06: return {"Mowing"};
+        case 0x07: return {"Homing"};
+        case 0x09: return {"Docking (contacts made)"};
+        case 0x0A: return {"Waiting to charge"};
+        case 0x0D: return {"Auto, outside slot"};
+        case 0x13: return {"Home menu"};
+        case 0x14: return {"Stay at home / homing"};
+        case 0x15: return {"Restart on next timer"};
+        default: { char t[16]; snprintf(t, sizeof(t), "Screen 0x%02X", s); return {t}; }
+      }
+  - platform: template
+    id: raw080_txt
+    name: "Display 0x080 b0-b6"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
+  - platform: template
+    id: raw300_txt
+    name: "Display 0x300 p06"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
+  - platform: template
+    id: raw081_txt
+    name: "Raw 0x081"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
+  - platform: template
+    id: raw3a0_txt
+    name: "Raw 0x3A0"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
+  - platform: template
+    id: raw301_txt
+    name: "Raw 0x301"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
   - platform: template
     id: test_result
     name: "Bench test result"
@@ -496,7 +748,6 @@ button:
           id: bench_burst
           side: 1
 
-# Controller health: false if ESPHome marked that canbus component FAILED at setup
 binary_sensor:
   - platform: template
     name: "Fred homing"
@@ -506,9 +757,18 @@ binary_sensor:
     device_class: moving
     lambda: 'return id(f301_b1) >= 0 && (id(f301_b1) & 0x04) != 0;'
   - platform: template
+    name: "Fred on dock"
+    icon: mdi:home-import-outline
+    lambda: 'return id(dock_cv) > 2000;'   # FW5: dock input > 20 V (0x301 b0 0x80 is charging, not docked)
+  - platform: template
+    name: "Fred charging"
+    device_class: battery_charging
+    lambda: 'return id(f301_b6) >= 0 && (id(f301_b6) & 0x20) != 0;'
+  - platform: template
     name: "Fred service mode"
     entity_category: diagnostic
     lambda: 'return id(svc_mode);'
+  # Controller health: false if ESPHome marked that canbus component FAILED at setup
   - platform: template
     name: "CAN A controller OK"
     entity_category: diagnostic
