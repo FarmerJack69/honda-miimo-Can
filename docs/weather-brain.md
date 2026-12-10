@@ -45,6 +45,10 @@ triggers:
       - input_number.fred_cool_day_below
       - input_number.fred_dew_warm_at
       - input_number.fred_dew_clear_night_adds
+      - input_boolean.fred_camera_check
+      - input_boolean.fred_camera_early_starts
+      - input_datetime.fred_camera_wait_until
+      - input_datetime.fred_camera_saw_dry_at
   - trigger: state
     entity_id: sensor.family_hub_hourly
     attribute: updated
@@ -96,7 +100,17 @@ actions:
         {%- set hi = dw.hi[0] -%}
         {%- set dew_until = dw.at[0] -%}
         {%- set dew_now = now() < dew_until -%}
-        {%- set lr0 = states('input_datetime.fred_last_rain') | as_datetime(none) -%}
+        {%- set cam_on = is_state('input_boolean.fred_camera_check','on') -%}
+        {%- set cam_early = is_state('input_boolean.fred_camera_early_starts','on') -%}
+        {%- set cw = state_attr('input_datetime.fred_camera_wait_until','timestamp') | as_datetime(none) -%}
+        {%- set cam_wait = (cw | as_local) if cw else none -%}
+        {%- set cam_waiting = cam_on and cam_wait is not none and cam_wait > now() -%}
+        {%- set cdr = state_attr('input_datetime.fred_camera_saw_dry_at','timestamp') | as_datetime(none) -%}
+        {%- set cam_dry = (cdr | as_local) if cdr else none -%}
+        {%- set cam_dry_recent = cam_on and cam_dry is not none and (now() - cam_dry).total_seconds() < 2400 -%}
+        {%- set clc = state_attr('input_datetime.fred_camera_last_check','timestamp') | as_datetime(none) -%}
+        {%- set cam_last = (clc | as_local) if clc else none -%}
+        {%- set lr0 = state_attr('input_datetime.fred_last_rain','timestamp') | as_datetime(none) -%}
         {%- set lr = now() if rain_now else (lr0 | as_local if lr0 else none) -%}
         {%- set since = ((now() - lr).total_seconds() / 3600) if lr else 99 -%}
         {%- set ns = namespace(next_rain=none, next_dry=none, wet6=0, tl=[], last_wet=lr) -%}
@@ -141,6 +155,10 @@ actions:
           {%- set d = {'hold': true, 'plan': 'Staying home: raining', 'icon': 'mdi:weather-pouring', 'tone': 'blue', 'reason': 'Holding Fred on the dock because ' ~ why_wet ~ '. ' ~ ('It should stop about ' ~ hm(ns.next_dry) ~ '. ' if ns.next_dry else '') ~ 'With ' ~ cond_txt ~ ' the grass needs about ' ~ dry_h | round(1) ~ ' h to dry' ~ (', so it should be dry by about ' ~ hm(dry_at) ~ '.' ~ dew_txt if dew_push else ', so he is free from about ' ~ hm(free_at) ~ '.'), 'next': 'Free ~' ~ hm(free_at)} -%}
         {%- elif rain_soon -%}
           {%- set d = {'hold': true, 'plan': 'Staying home: rain due', 'icon': 'mdi:weather-cloudy-clock', 'tone': 'blue', 'reason': 'Rain is due about ' ~ hm(ns.next_rain) ~ ', so it is not worth sending Fred out for a soaking. He stays on the dock.', 'next': 'Rain ~' ~ hm(ns.next_rain)} -%}
+        {%- elif cam_waiting -%}
+          {%- set d = {'hold': true, 'plan': 'Staying home: camera says wet', 'icon': 'mdi:cctv', 'tone': 'amber', 'reason': 'The forecast says the grass should be dry, but the patio camera still saw it wet at ' ~ hm(cam_last) ~ '. Fred waits until ' ~ hm(cam_wait) ~ ', then the camera looks again.', 'next': 'Re-check ~' ~ hm(cam_wait)} -%}
+        {%- elif cam_early and cam_dry_recent and (dew_now or since < dry_h) and now() >= ([dew_until, free_at] | max) - timedelta(minutes=35) -%}
+          {%- set d = {'hold': false, 'plan': 'Free early: camera says dry', 'icon': 'mdi:cctv', 'tone': 'green', 'reason': 'The forecast said about ' ~ hm([dew_until, free_at] | max) ~ ', but the patio camera saw it dry at ' ~ hm(cam_dry) ~ ', so Fred can go now. ' ~ nr_txt, 'next': ('Rain ~' ~ hm(ns.next_rain)) if ns.next_rain else 'Dry for 48 h'} -%}
         {%- elif dew_now and not (since < dry_h and free_at > dew_until) -%}
           {%- set d = {'hold': true, 'plan': 'Staying home: morning dew', 'icon': 'mdi:weather-fog', 'tone': 'amber', 'reason': 'Waiting for the morning dew to clear (' ~ dw.why[0] ~ '), so Fred is free from ' ~ hm(dew_until) ~ '. ' ~ nr_txt, 'next': 'Free ~' ~ hm(dew_until)} -%}
         {%- elif since < dry_h and since >= dry_h * 0.5 and ns.wet6 >= 3 and not dew_now -%}
@@ -153,7 +171,7 @@ actions:
           {%- set d = {'hold': false, 'plan': 'Free: waiting for his timer', 'icon': 'mdi:timer-sand', 'tone': 'green', 'reason': ('Dry since ' ~ hm(lr) ~ '. ' if lr else 'No recent rain. ') ~ 'Nothing is stopping him; his next slot starts ' ~ hm(slot_next | as_datetime(none)) ~ '. ' ~ nr_txt, 'next': 'Slot ' ~ hm(slot_next | as_datetime(none))} -%}
         {%- endif -%}
         {%- if not ctrl -%}{%- set d = dict(d, reason='HA control is off, so this is advice only and Fred is on his own timer. ' ~ d.reason) -%}{%- endif -%}
-        {{ dict(d, rain_now=rain_now, drying_hours=dry_h | round(1), drying_factor=f | round(2), hours_since_rain=since | round(1), next_rain=(ns.next_rain.isoformat() if ns.next_rain else none), free_at=free_at.isoformat(), wet_hours_6h=ns.wet6, timeline=ns.tl, mode=mode, ha_control=ctrl, dew_until=dew_until.isoformat(), dew_why=dw.why[0], dew_tomorrow=dw.at[1].isoformat(), dew_why_tomorrow=dw.why[1], day_high=hi, updated=now().isoformat(timespec='seconds')) | to_json }}
+        {{ dict(d, rain_now=rain_now, drying_hours=dry_h | round(1), drying_factor=f | round(2), hours_since_rain=since | round(1), next_rain=(ns.next_rain.isoformat() if ns.next_rain else none), free_at=free_at.isoformat(), wet_hours_6h=ns.wet6, timeline=ns.tl, mode=mode, ha_control=ctrl, dew_until=dew_until.isoformat(), dew_why=dw.why[0], dew_tomorrow=dw.at[1].isoformat(), dew_why_tomorrow=dw.why[1], day_high=hi, camera_on=cam_on, release_at=(cam_wait if d.plan == 'Staying home: camera says wet' else (dew_until if d.plan == 'Staying home: morning dew' else free_at)).isoformat(), updated=now().isoformat(timespec='seconds')) | to_json }}
   # HA won't turn to_json output (JSON true/false) into a dict by itself.
   - variables:
       brain: "{{ brain_json | from_json }}"
@@ -223,6 +241,10 @@ actions:
             data: { option: Weather-smart }
 ```
 
+## Optional: camera check
+
+See [camera-check.md](camera-check.md). If you don't use it, create the two booleans (`input_boolean.fred_camera_check`, `input_boolean.fred_camera_early_starts`) and leave them off, and the brain behaves exactly as above. The three `input_datetime.fred_camera_*` helpers can also be created and left empty.
+
 ## Limits and what's next
-- The dew model is a rule of thumb. Phase 2 adds a camera check of a dark patio (wet stone goes from dark grey to black) through an image LLM, capped to a few calls a day and off while hibernating, with "grass was wet / was fine" buttons to calibrate the drying time.
+- The dew model is a rule of thumb; the optional camera check and the calibration buttons (see camera-check.md) correct it on your own lawn.
 - Phase 3: a real rain sensor (just type its entity id into `input_text.fred_rain_sensor`).

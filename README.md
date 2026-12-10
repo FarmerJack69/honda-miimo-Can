@@ -175,7 +175,8 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 - [x] Home Assistant takes back control automatically after the mower restarts
 - [x] Wi-Fi: drive the XIAO C6's RF switch (GPIO3 low), optional external antenna
 - [x] **Weather-smart mowing, phase 1** (forecast only): stays home in rain, waits for the grass to dry, cuts before long wet spells, explains why — [docs/weather-brain.md](docs/weather-brain.md)
-- [ ] Weather phase 2: camera check of a wet patio via an image LLM, with calibration buttons; phase 3: rain sensor
+- [x] Weather phase 2 (optional): camera check of the patio via an image LLM, early starts when it's already dry, calibration buttons — [docs/camera-check.md](docs/camera-check.md)
+- [ ] Weather phase 3: rain sensor (already supported, just name the entity)
 - [ ] Rebuild fault codes in HA; `lawn_mower` entity
 - [ ] Diagnostic (dealer-tool) protocol — still unknown
 - [ ] Later: odometry from the wheel-speed frames (+ a gyro) for a coverage map
