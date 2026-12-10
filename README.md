@@ -1,120 +1,30 @@
 # honda-miimo-can 🌱🤖
 
-**Make a "dumb" Honda Miimo HRM310 / HRM520 robot mower talk to Home Assistant, via its internal CAN bus and an ESP32 (ESPHome).**
+**Make a "dumb" Honda Miimo HRM310 / HRM520 robot mower work with Home Assistant: a small ESP32 CAN gateway inside the mower, plus weather-smart mowing.**
 
-> ⚠️ **Status: work in progress — control works.** Reading the bus works and most of the status is decoded (battery, mowing / homing / docked / charging, bumps, lift, cover, mode). Nothing sent from the service port changes what the mower does (see [Why the service port can't control it](#why-the-service-port-cant-control-it)), so control is done by a **CAN gateway between the display and the main board** — now **built, fitted and tested over a full cycle (Dec 2026): Home Assistant keeps the mower on the dock, sends it home mid-mow, and releasing the hold sends it back out.** No comms errors since firmware 4, and Home Assistant takes back control automatically after the mower is restarted. Build and test notes: [`docs/gateway.md`](docs/gateway.md); Home Assistant automations: [`docs/home-assistant.md`](docs/home-assistant.md).
+> ✅ **Status (Dec 2026): working end to end on our HRM310.** A two-port CAN gateway between the display and the main board lets Home Assistant keep the mower on its dock, send it home mid-mow and let it back out, and reads battery, state and charging. No comms faults since gateway firmware 4; Home Assistant takes back control automatically after the mower restarts. On top of that, a **weather brain** keeps it in when it's raining, still drying or dewy and explains why, with an **optional** camera check of a wet patio via an image AI.
 >
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Honda. You modify your own mower at your own risk.
 
 Discussion: [Home Assistant Community thread](https://community.home-assistant.io/t/honda-miimo-hrm310-520-robot-mower-home-assistant-via-its-hidden-can-bus-esphome/1037576)
 
 ## Why
-The HRM310/520 has no app, Bluetooth or Wi-Fi. Newer "Live" Miimos are rebadged Bosch Indego units and work with the Indego integration, but the 310/520 has had **nothing**. The goal:
-- Read battery, mowing state, docked/charging and errors in Home Assistant
-- Keep it docked when it's wet; let it mow when it's dry
+The HRM310/520 has no app, Bluetooth or Wi-Fi. Newer "Live" Miimos are rebadged Bosch Indego units and work with the Indego integration, but the 310/520 has had **nothing**. What this project gives you:
+- **Hold at home / go** from Home Assistant — works on the dock and mid-mow; the mower's own timer still decides *when* it mows.
+- **Status in Home Assistant:** battery %, voltage, current, on dock, charging, mowing / homing / waiting, cover, lift and warning flags.
+- **Weather-smart mowing:** stays in when it's raining or rain is due, waits for the grass to dry (humidity, temperature, wind and solar adjusted), waits for morning dew, cuts before a long wet spell — [`docs/weather-brain.md`](docs/weather-brain.md).
+- **Optional camera check** (LLM Vision): looks at a patio before letting the mower out and can let it go early if it's already dry — [`docs/camera-check.md`](docs/camera-check.md).
+- **Fail-safe:** unpowered or faulty, the gateway's relays put the mower back to 100 % stock.
 
-## The find: a hidden CAN service port
-Under the top shell there's a loose, unused **blue 4-pin connector**: Honda's power-equipment diagnostic link connector (DLC). It's a tap on the mower's internal **CAN bus** between the display unit and the main controller.
-
-| Wire | Function | Notes |
-|---|---|---|
-| Black | Ground | |
-| Red | The **display's re-programming (bootloader) line** — spliced straight through to the display connector (pin 1, see below) | High-impedance input, ~0.17 V with the mower on. **Never drive it** — it's a firmware door to the display, not a settings door. |
-| Blue | **CAN-H** | |
-| Green | **CAN-L** | |
-
-- Mower **off**: Blue↔Green ≈ **62 Ω** (two 120 Ω terminators in parallel → don't add a third).
-- Mower **on**: both lines idle ≈ 2.1 V (CAN recessive), constant traffic.
-- **500 kbit/s**, 11-bit IDs, 8-byte frames, ~270 frames/s.
-- The service port is spliced into the harness run between the main board and the display; it has no terminator of its own (one 120 Ω at the display, one at the main board).
-
-_Photos of the connector location: TODO_
-
-## Hardware
-| Part | Notes |
-|---|---|
-| ESP32 DevKit (WROOM-32) | Any ESP32 with a TWAI/CAN controller (not C2/C61). |
-| CAN transceiver | **For transmitting, use a genuine 5 V transceiver** (TJA1050/TJA1051/TCAN1042 etc.). The cheap blue **GY-230 "VP230" SN65HVD230 modules receive fine but their frames are rejected by the mower** — see [Solved](#solved-our-frames-got-rejected). For read-only sniffing a GY-230 works. **Remove any 120 Ω terminator** (R2 on the GY-230, jumper J1 on MCP2515 boards). |
-| Jumper wires / mating plug | A Dr.H DLC harness may be the proper mating plug. |
-
-### Option A — read-only sniffer (ESP32 TWAI + GY-230)
-| SN65HVD230 | Connect to |
-|---|---|
-| 3V3 | ESP32 3V3 |
-| GND | ESP32 GND **and** Miimo black |
-| CTX | ESP32 GPIO5 |
-| CRX | ESP32 GPIO4 |
-| CANH | Miimo blue |
-| CANL | Miimo green |
-
-Miimo red stays **disconnected**.
-
-### Option B — transmit-capable (ESP32 + MCP2515/TJA1050 board, proven Dec 2026)
-A common blue "MCP2515 + TJA1050" SPI board (8 MHz crystal), run **stock at 5 V** from the ESP32 DevKit's VIN pin (USB-powered, ~5.0 V). Remove the J1 120 Ω jumper.
-
-| MCP2515 board | Connect to |
-|---|---|
-| VCC | ESP32 VIN (5 V) |
-| GND | ESP32 GND **and** Miimo black |
-| SCK | GPIO18 |
-| SI | GPIO23 |
-| CS | GPIO5 |
-| SO | GPIO19 **through a divider**: 2.2 kΩ from SO to GPIO19, 3.9 kΩ from GPIO19 to GND (5 V → ~3.2 V; the ESP32 is not 5 V tolerant) |
-| INT | not used |
-| CANH / CANL | Miimo blue / green |
-
-Config: [`esphome/miimo-mcp2515-tx-test.yaml`](esphome/miimo-mcp2515-tx-test.yaml). Note the MCP2515 only has two receive buffers, so with ESPHome polling it receives roughly half of the ~270 frames/s — fine for sending, not ideal as the main sniffer.
-
-## Firmware (ESPHome)
-[`esphome/miimo-can-sniffer.yaml`](esphome/miimo-can-sniffer.yaml) — a **listen-only** sniffer (never transmits or ACKs). It exposes decoded Home Assistant sensors (battery %, voltage, current, dock voltage, mode, state, charging, cover open, lifted, bump, blades, driving, homing, on dock), plus an event log and a "new ID" log for reverse-engineering.
-
-> **Important:** set `rx_queue_len: 256`. Also note: on this bus a **listen-only** node sees a steady trickle of bus errors and loses some frames, while a node in **normal mode** (which ACKs) receives all ~272 frames/s cleanly. One of the mower's modules ACKs about half a bit late, which seems to upset listen-only receivers. If you need every frame, a normal-mode node with a good transceiver is better (it will ACK and can send error frames, so only do that once you're comfortable with it).
-
-## Decoded frames
-Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
-
-| ID | What |
-|---|---|
-| 0x080 | Display → main board. **b1 = command/mode** (bit-field: 0x20 Auto, 0x10 Manual, 0x01 mow, 0x02 go home, 0x04 wait for timer). **b7 = keypad**. b0 = UI flags (cover, PIN unlocked). |
-| 0x081 / 0x090 / 0x3A0 | Cover open (b1 0x20), lifted (b1 0x02), warning active (b3 0x80). |
-| 0x300 | Multiplexed status (byte 0 = page). Page 06 b6 = display screen / state ID. |
-| 0x301 | Main-board activity: ready / blades / drive / homing / charging, bump and lift sensors, collision events. |
-| 0x321 | **Battery**: voltage ×100, current, %, dock voltage, (temperature?). |
-| 0x091 | Boundary-wire signal levels. |
-| 0x501 | ASCII software version. |
-
-Notable: **the display unit owns the mowing schedule.** Timer edits never appear on the bus; at slot boundaries the display changes 0x080 b1 by itself and the main board follows, with no cover-close needed.
-
-## Bus schedule
-Measured with an edge log on a C6 logger: everything runs off a fixed **20 ms cycle**.
-- Every 20 ms: `0x090 → 0x080 → 0x081 → 0x091` — 0x090 is the main board's tick, 0x080 is the display's reply.
-- Every 100 ms (every 5th cycle) the 0x300/0x301/0x311/0x321/0x331/0x341 group follows.
-- 0x501 every 500 ms; 0x3A0 only on events (warnings/faults).
-- Opening the cover: 0x081 changes first, then 0x090 one tick later, then 0x301, and the display's 0x080 last (~50–80 ms).
-
-## Hidden service/test menu
-From the main menu: press **Home** (just beeps), type **2 4 7**, press **Enter** → a spanner menu with motor, sensor, alarm, display and keypad tests, signal check, tilt calibration and activation counters. While a test screen is open 0x080 b1 = 0x48. ⚠️ Don't calibrate tilt with the mower tilted.
-
-## Why the service port can't control it
-Everything below was sent from the service port and **verified on the bus by an independent logger** — none of it changed the mower's behaviour, and none of it got a reply:
-- Diagnostic requests (UDS/KWP/OBD) on 0x7DF, 0x7E0–0x7E7 and 16 IDs in total, including 29-bit
-- A remote-frame (RTR) sweep of every unused 11-bit ID (2,036 frames)
-- A CANopen SDO probe of node IDs 1–127 → it isn't CANopen
-- Injected 0x080 "Stay at home" frames — single, bursts and latched, both **on the dock and while mowing**
-- Injected 0x090 "cover open" frames
-
-The reason: **the display owns the mode and settings** (PIN, timers, history). It broadcasts its decision in 0x080 every 20 ms and never reads 0x080 back; the main board simply follows it. The keypad is wired straight into the display's chip, not onto CAN. A frame sent "as the display" just collides with the real one every 20 ms, and the display never changes its mind.
-
-A genuine Stay from mowing (STOP → menu → close cover) produces 0x080 `01 02 03 3A …` and the main board turns for home ~250 ms later — so the main board *does* act on 0x080. It just has to come from the display's side of the wire.
-
-## The gateway (Dec 2026)
-So instead of shouting into the bus, the plan is to **sit in the middle of it**: cut the CAN pair at the display's connector and put a two-port CAN gateway between the display and the main board.
+## How it works
+**The display owns the mode.** It broadcasts its decision (Auto, Home, Manual, PIN screen…) in frame 0x080 every 20 ms and the main board simply follows. Nothing sent from the outside can change that — the display never listens (see [Lessons learned](#lessons-learned-the-service-port)). So the gateway **sits in the middle**: it cuts the CAN pair at the display's connector, forwards everything, and when Home Assistant asks for "hold at home" it rewrites the display's 0x080 to the Stay pattern on its way to the main board.
 
 ```
 Display ── CAN A ── [ transceiver A ]── ESP32-C6 ──[ transceiver B ] ── CAN B ── main board (+ service port)
    └───────────── relays de-energised = wired straight through, gateway absent ─────────────┘
 ```
 
+## The gateway
 - **Default: transparent forwarding** in both directions.
 - **"Hold at home"** = on frames from display → main board, rewrite 0x080 to the Stay pattern. **"Go"** = stop rewriting, and the mower follows its own timers again. The gateway can only ever keep the mower home; it never synthesises Auto/Manual or touches STOP, cover, lift/tilt or test bits.
 - **Fail-safe:** two non-latching DPDT relays (Panasonic TQ2) wire the display straight to the harness whenever the gateway is unpowered, crashed or watchdogged — the mower is then 100 % stock.
@@ -141,16 +51,120 @@ _The finished gateway: relays (left), transceivers (centre), XIAO ESP32-C6 (righ
 
 Termination measured: ~120 Ω inside the display, ~123 Ω looking into the harness. Meter both reds before cutting anything (pin 2 ≈ 8.2 V with the mower on, pin 1 ≈ 0.2 V).
 
-### Results so far
+### Results
 - **Forwarding:** display side 120 frames/s ↔ main board 152 frames/s, all forwarded, 0 TX errors; menus, PIN, fault history and the Help screen all normal through the gateway. Switching the relays in and out is clean.
 - **Hold at home works.** The main board obeys a rewritten 0x080 with no cover-close needed. Started off the dock in Auto → homing within 3 s. **Mid-mow → homing 3 s after switching hold on in Home Assistant → docked and charging.**
 - **Hold on the dock works** (it stays put after charging even inside a timer slot), and **releasing hold sends it back out**.
 - **Comms errors fixed in firmware 4** (Wi-Fi power saving off, no reboot on Wi-Fi drop-outs): about an hour in circuit with nothing new in the fault log. The occasional late display frame turned out to be the display itself pausing.
+- **Wi-Fi fixed in firmware 6:** the XIAO ESP32-C6's RF switch (GPIO3) must be driven low; that alone gave ~20 dB. An optional external antenna (U.FL, switchable from Home Assistant, auto-fallback) adds ~6 dB. Now −53 dBm at the dock and −67…−69 dBm at the far end of the garden, with the gateway sealed inside the mower.
+- **A full day in circuit** (menus, timer edits, docked hold, release, mowing, hold mid-mow, homing, docking, lift alarm, switch-off): no comms faults in the mower's fault log.
 - **Fault codes** (3A0xx) aren't sent as numbers: the main board sends raw sensor states plus one "warning active" flag, and the display works out the code. See [`docs/can-decode.md`](docs/can-decode.md).
 
 Full details: [`docs/gateway.md`](docs/gateway.md).
 
-## Solved: our frames got rejected
+## Home Assistant
+- **Control and restart handling:** helpers and three automations so Home Assistant re-applies hold after the mower restarts, remembers manual changes, and stands down if the gateway faults — [`docs/home-assistant.md`](docs/home-assistant.md).
+- **Weather brain** (forecast only, no extra hardware): modes (Weather-smart, Stay home today, Go out today, Stay home, Follow his timer, Hibernating), drying model, sliding morning-dew start, Predbat-style written plan and a 12-hour timeline published as an MQTT sensor — [`docs/weather-brain.md`](docs/weather-brain.md).
+- **Camera check (optional)** and "grass was wet / was fine" calibration buttons — [`docs/camera-check.md`](docs/camera-check.md).
+
+## Decoded frames
+Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
+
+| ID | What |
+|---|---|
+| 0x080 | Display → main board. **b1 = command/mode** (bit-field: 0x20 Auto, 0x10 Manual, 0x01 mow, 0x02 go home, 0x04 wait for timer). **b7 = keypad**. b0 = UI flags (cover, PIN unlocked). |
+| 0x081 / 0x090 / 0x3A0 | Cover open (b1 0x20), lifted (b1 0x02), warning active (b3 0x80). |
+| 0x300 | Multiplexed status (byte 0 = page). Page 06 b6 = display screen / state ID. |
+| 0x301 | Main-board activity: ready / blades / drive / homing / charging, bump and lift sensors, collision events. |
+| 0x321 | **Battery**: voltage ×100, current, %, dock voltage, (temperature?). |
+| 0x091 | Boundary-wire signal levels. |
+| 0x501 | ASCII software version. |
+
+Notable: **the display unit owns the mowing schedule.** Timer edits never appear on the bus; at slot boundaries the display changes 0x080 b1 by itself and the main board follows, with no cover-close needed.
+
+## Bus schedule
+Measured with an edge log on a C6 logger: everything runs off a fixed **20 ms cycle**.
+- Every 20 ms: `0x090 → 0x080 → 0x081 → 0x091` — 0x090 is the main board's tick, 0x080 is the display's reply.
+- Every 100 ms (every 5th cycle) the 0x300/0x301/0x311/0x321/0x331/0x341 group follows.
+- 0x501 every 500 ms; 0x3A0 only on events (warnings/faults).
+- Opening the cover: 0x081 changes first, then 0x090 one tick later, then 0x301, and the display's 0x080 last (~50–80 ms).
+
+## Hidden service/test menu
+From the main menu: press **Home** (just beeps), type **2 4 7**, press **Enter** → a spanner menu with motor, sensor, alarm, display and keypad tests, signal check, tilt calibration and activation counters. While a test screen is open 0x080 b1 = 0x48. ⚠️ Don't calibrate tilt with the mower tilted.
+
+## Lessons learned: the service port
+We started here. It's the easy way to **read** the bus, but it **can't control** the mower — kept for anyone who wants a read-only sniffer, and as a record of what didn't work.
+
+### A hidden CAN service port
+Under the top shell there's a loose, unused **blue 4-pin connector**: Honda's power-equipment diagnostic link connector (DLC). It's a tap on the mower's internal **CAN bus** between the display unit and the main controller.
+
+| Wire | Function | Notes |
+|---|---|---|
+| Black | Ground | |
+| Red | The **display's re-programming (bootloader) line** — spliced straight through to the display connector (pin 1, see below) | High-impedance input, ~0.17 V with the mower on. **Never drive it** — it's a firmware door to the display, not a settings door. |
+| Blue | **CAN-H** | |
+| Green | **CAN-L** | |
+
+- Mower **off**: Blue↔Green ≈ **62 Ω** (two 120 Ω terminators in parallel → don't add a third).
+- Mower **on**: both lines idle ≈ 2.1 V (CAN recessive), constant traffic.
+- **500 kbit/s**, 11-bit IDs, 8-byte frames, ~270 frames/s.
+- The service port is spliced into the harness run between the main board and the display; it has no terminator of its own (one 120 Ω at the display, one at the main board).
+
+_Photos of the connector location: TODO_
+
+### Sniffer hardware
+| Part | Notes |
+|---|---|
+| ESP32 DevKit (WROOM-32) | Any ESP32 with a TWAI/CAN controller (not C2/C61). |
+| CAN transceiver | **For transmitting, use a genuine 5 V transceiver** (TJA1050/TJA1051/TCAN1042 etc.). The cheap blue **GY-230 "VP230" SN65HVD230 modules receive fine but their frames are rejected by the mower** — see [Solved](#solved-our-frames-got-rejected). For read-only sniffing a GY-230 works. **Remove any 120 Ω terminator** (R2 on the GY-230, jumper J1 on MCP2515 boards). |
+| Jumper wires / mating plug | A Dr.H DLC harness may be the proper mating plug. |
+
+#### Option A — read-only sniffer (ESP32 TWAI + GY-230)
+| SN65HVD230 | Connect to |
+|---|---|
+| 3V3 | ESP32 3V3 |
+| GND | ESP32 GND **and** Miimo black |
+| CTX | ESP32 GPIO5 |
+| CRX | ESP32 GPIO4 |
+| CANH | Miimo blue |
+| CANL | Miimo green |
+
+Miimo red stays **disconnected**.
+
+#### Option B — transmit-capable (ESP32 + MCP2515/TJA1050 board, proven Dec 2026)
+A common blue "MCP2515 + TJA1050" SPI board (8 MHz crystal), run **stock at 5 V** from the ESP32 DevKit's VIN pin (USB-powered, ~5.0 V). Remove the J1 120 Ω jumper.
+
+| MCP2515 board | Connect to |
+|---|---|
+| VCC | ESP32 VIN (5 V) |
+| GND | ESP32 GND **and** Miimo black |
+| SCK | GPIO18 |
+| SI | GPIO23 |
+| CS | GPIO5 |
+| SO | GPIO19 **through a divider**: 2.2 kΩ from SO to GPIO19, 3.9 kΩ from GPIO19 to GND (5 V → ~3.2 V; the ESP32 is not 5 V tolerant) |
+| INT | not used |
+| CANH / CANL | Miimo blue / green |
+
+Config: [`esphome/miimo-mcp2515-tx-test.yaml`](esphome/miimo-mcp2515-tx-test.yaml). Note the MCP2515 only has two receive buffers, so with ESPHome polling it receives roughly half of the ~270 frames/s — fine for sending, not ideal as the main sniffer.
+
+### Sniffer firmware (ESPHome)
+[`esphome/miimo-can-sniffer.yaml`](esphome/miimo-can-sniffer.yaml) — a **listen-only** sniffer (never transmits or ACKs). It exposes decoded Home Assistant sensors (battery %, voltage, current, dock voltage, mode, state, charging, cover open, lifted, bump, blades, driving, homing, on dock), plus an event log and a "new ID" log for reverse-engineering.
+
+> **Important:** set `rx_queue_len: 256`. Also note: on this bus a **listen-only** node sees a steady trickle of bus errors and loses some frames, while a node in **normal mode** (which ACKs) receives all ~272 frames/s cleanly. One of the mower's modules ACKs about half a bit late, which seems to upset listen-only receivers. If you need every frame, a normal-mode node with a good transceiver is better (it will ACK and can send error frames, so only do that once you're comfortable with it).
+
+### Why the service port can't control it
+Everything below was sent from the service port and **verified on the bus by an independent logger** — none of it changed the mower's behaviour, and none of it got a reply:
+- Diagnostic requests (UDS/KWP/OBD) on 0x7DF, 0x7E0–0x7E7 and 16 IDs in total, including 29-bit
+- A remote-frame (RTR) sweep of every unused 11-bit ID (2,036 frames)
+- A CANopen SDO probe of node IDs 1–127 → it isn't CANopen
+- Injected 0x080 "Stay at home" frames — single, bursts and latched, both **on the dock and while mowing**
+- Injected 0x090 "cover open" frames
+
+The reason: **the display owns the mode and settings** (PIN, timers, history). It broadcasts its decision in 0x080 every 20 ms and never reads 0x080 back; the main board simply follows it. The keypad is wired straight into the display's chip, not onto CAN. A frame sent "as the display" just collides with the real one every 20 ms, and the display never changes its mind.
+
+A genuine Stay from mowing (STOP → menu → close cover) produces 0x080 `01 02 03 3A …` and the main board turns for home ~250 ms later — so the main board *does* act on 0x080. It just has to come from the display's side of the wire.
+
+### Solved: our frames got rejected
 For two evenings **every frame we transmitted from the service port was destroyed near its end** — any ID (0x050, 0x080, 0x7DF), any payload, any timing. The ESP32 logged bit errors, ~245 µs into an 8-byte frame, then retried until bus-off.
 
 What we ruled out along the way: wiring/contacts (63 Ω through the whole lead), bitrate (493.8–519.5 kbit/s), sample point (75 %, 81 %, 87.5 %, 94 %), timing, ID clashes, RX-queue overflow, and the CAN controller itself — an **ESP32-C6** (newer TWAI) failed the same way (40–90 bus errors per attempt; an independent observer never saw the frame).
@@ -184,6 +198,7 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 
 ## Safety
 - Sniff in **listen-only** mode first.
+- The gateway only ever patches toward **Stay** (keep home); it never starts the mower or touches STOP, cover, lift/tilt or test bits, and its relays fall back to stock when unpowered.
 - Never interfere with STOP, the cover switch, or the lift/tilt safety systems.
 - Never drive the red re-programming line.
 - Don't do lift tests on the dock with the cover closed — the mower will reverse to re-seat itself on the contacts even while lifted.
