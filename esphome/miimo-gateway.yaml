@@ -1,7 +1,11 @@
 # Board: Seeed Studio XIAO ESP32C6 (Seeed Studio)
 # Definition: definitions/boards/seeed_xiao_esp32c6/manifest.yaml
 #
-# Miimo gateway - FIRMWARE 5 (10 Dec 2026): firmware 4 + raw logging of the warning/event frames to find
+# Miimo gateway - FIRMWARE 6 (10 Dec 2026): firmware 5 + switchable external antenna.
+#   'External antenna' switch in HA: GPIO3 low (RF switch enabled), GPIO14 high = U.FL socket, low = onboard
+#   ceramic. Remembered across boots. SAFETY: if Wi-Fi has been down for 90 s while on external (e.g. no
+#   antenna plugged in), it reverts to the onboard antenna by itself.
+# FW5: firmware 4 + raw logging of the warning/event frames to find
 #   where the 3A0xx fault codes come from (0x081, 0x3A0, 0x301 full 8 bytes, publish on change),
 #   screen labels fixed (0x02 = waiting for timer, 0x07 = homing), 'on dock' from dock voltage,
 #   0x090 gap meter removed (0x090 is not periodic).
@@ -38,12 +42,15 @@
 #   CAN B (main ECU side):  RX D5 = GPIO23, TX D8  = GPIO19
 #   Relays K1+K2 via Q1:    D4 = GPIO22 (high = gateway in circuit; R6 holds it off at boot)
 #   +8V sense:              D0 = GPIO0, divider 20k / 6k8 (x3.941)
-# Onboard antenna only. Add GPIO3 low + GPIO14 high on_boot if the U.FL antenna is ever fitted.
+#   Antenna RF switch:      GPIO3 (low = enable), GPIO14 (high = external U.FL, low = onboard)
 
 esphome:
   name: miimo-gateway
   friendly_name: Miimo Gateway
   on_boot:
+    - priority: 800
+      then:
+        - output.turn_off: rf_switch_power   # GPIO3 low = RF switch on (antenna chosen by GPIO14)
     - priority: 600
       then:
         - lambda: |-
@@ -198,6 +205,10 @@ globals:
   - id: raw301
     type: uint64_t
     initial_value: '0'
+  # FW6: antenna fallback
+  - id: wifi_down_since_ms
+    type: uint32_t
+    initial_value: '0'
   - id: last_tick_us           # main-loop stall: gap between 20 ms interval ticks
     type: uint32_t
     initial_value: '0'
@@ -324,6 +335,9 @@ output:
       number: GPIO15          # XIAO C6 yellow user LED, active low
       inverted: true
   - platform: gpio
+    id: rf_switch_power
+    pin: GPIO3                # XIAO C6 RF switch enable, active low
+  - platform: gpio
     id: relay_drive
     pin: GPIO22               # D4 -> R5 -> Q1 base
 
@@ -425,6 +439,15 @@ switch:
     optimistic: true
     restore_mode: ALWAYS_OFF
 
+  # FW6: antenna select. On = external U.FL antenna, off = onboard ceramic. Remembered across boots.
+  - platform: gpio
+    id: ext_antenna
+    name: "External antenna"
+    icon: mdi:antenna
+    entity_category: config
+    pin: GPIO14
+    restore_mode: RESTORE_DEFAULT_OFF
+
   # Silence watchdog: drop to bypass if either side is silent for > 100 ms while in circuit.
   # Leave OFF on the bench (only one side talks). Turn ON in Fred.
   - platform: template
@@ -454,6 +477,18 @@ interval:
           }
           if (id(silence_watchdog).state && now - id(in_circuit_since_ms) > 500) {
             if (now - id(last_rx_a_ms) > 100 || now - id(last_rx_b_ms) > 100) id(go_bypass)->execute(5);
+          }
+  # FW6: if Wi-Fi has been down 90 s while on the external antenna, fall back to the onboard one
+  - interval: 5s
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          if (wifi::global_wifi_component->is_connected()) { id(wifi_down_since_ms) = 0; return; }
+          if (id(wifi_down_since_ms) == 0) { id(wifi_down_since_ms) = now == 0 ? 1 : now; return; }
+          if (id(ext_antenna).state && now - id(wifi_down_since_ms) > 90000) {
+            ESP_LOGW("antenna", "No Wi-Fi for 90 s on the external antenna - reverting to onboard");
+            id(ext_antenna).turn_off();
+            id(wifi_down_since_ms) = 0;
           }
   # FW4/FW5: raw-frame text sensors, published only when they change
   - interval: 200ms

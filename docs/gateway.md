@@ -85,11 +85,13 @@ With firmware 3 in circuit the display occasionally showed a short display ↔ m
 
 Firmware 4 turned Wi-Fi power saving off, stopped Wi-Fi drop-outs from rebooting the gateway, deepened the receive queues and added latency meters. Since then: no comms errors in about an hour in circuit. The meters showed the gateway's own loop staying at ~21 ms throughout; the few late display frames (up to ~42 ms) came from **the display itself pausing**, e.g. while it saves a timer edit, not from the gateway. A dedicated forwarding task wasn't needed.
 
-## Wi-Fi
-With the board bagged and fully enclosed under the keypad (the final fit), the onboard antenna gives about −74 dBm at best on the lawn and −86 to −93 dBm at the dock. There were brief (sub-second) drop-outs at the far end of the garden; the gateway rides through them and keeps the hold. Next: try the XIAO's U.FL socket with a flexible 2.4 GHz antenna (GPIO3 low + GPIO14 high selects it).
+## Wi-Fi — set GPIO3 low on the XIAO ESP32-C6!
+Firmwares 1–5 never drove **GPIO3**, which enables the XIAO C6's antenna RF switch. With the board bagged and fully enclosed under the keypad, the onboard antenna read −82 to −87 dBm in the garage (and −86 to −93 at the dock, with brief drop-outs at the far end of the lawn). Firmware 6 drives GPIO3 low at boot: **same spot, mower untouched, the onboard antenna went to −63 to −67 dBm, about 20 dB better.**
+
+Firmware 6 also adds an "External antenna" switch (GPIO14 high = U.FL socket), remembered across boots, which falls back to the onboard antenna by itself if Wi-Fi has been down for 90 s on the external one. With GPIO3 fixed, an external antenna is optional extra margin.
 
 ## Still to do
-- External antenna (switchable from HA, with automatic fall-back to the onboard one).
+- Re-measure Wi-Fi at the dock and far lawn with GPIO3 fixed; optionally try an external U.FL antenna.
 - Fault codes: capture lifted / tilt / obstruction while mowing and rebuild the 3A0xx code in HA (see [`can-decode.md`](can-decode.md)).
 - Weather-smart automations on top of the hold helper.
 - Conformal coat and a proper PCB after a season on the stripboard.
