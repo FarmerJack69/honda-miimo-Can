@@ -71,6 +71,13 @@ The CAN pair is cut near the display connector and joined with lever connectors:
 - Bench-only test buttons (refused below 10 V, so they can never fire inside the mower).
 - **Switch to bypass before any OTA update.** Flashing while in circuit drops the relays mid-traffic and logs a fault.
 
+### Firmware 7 (11 Dec 2026)
+> The YAML in this repo is still firmware 6. **The firmware 7 file follows with the next flash** (it bundles one more small change: the mimic switch below will default to ON on a fresh flash). Everything below is running in our mower now.
+
+- **Hold mimics the keypad Stay screen.** The display sends two things the main board sees: the command (0x080) and its current screen ID (0x300 page 06, byte 6). A real keypad Home → Stay sends command `02 03 3A …` **and** screen 0x14. Our hold rewrote only the command, so the main board saw "Stay" with the display's own screen ID (0x07 homing, 0x06 mowing…). Firmware 7 also rewrites that byte to **0x14**, only in display → main frames and only while the hold is actually patching 0x080. Result: on the bus, the hold is now identical to a genuine keypad Stay. **The mower's behaviour didn't change** — it already obeyed 0x080 alone — but there's no longer any difference from the OEM sequence, so it's on by default. Switch: "Hold: mimic keypad Stay screen" (config, hidden in our HA); turn it off only for A/B debugging. 0 TX errors and no new faults with it running.
+- New sensors: **Fred paused (needs Enter)** (lid shut after STOP, command 0x00 — only Enter on the keypad restarts it, HA can't), **Fred spiral cut** (0x301 b2 0x80), left/right wheel speed and blade speed (0x331), blade drive level (0x311), boundary signal 1/2 (0x091 b2/b3), patched 0x300 frames/s.
+- Screen labels: 0x09 = **Paused (press Enter)**, 0x05 = boundary turn after a spiral.
+
 ## Test results (HRM310, main board 2.5.0, display 1.2.1)
 1. **Bench:** 5 V and 3.3 V rails correct, relays switch from HA, bypass 0.2 Ω per wire, terminators 117–120 Ω. Forwarding and TX proven both ways using an MCP2515 board as the other node.
 2. **In the mower, forwarding only:** display side 120 frames/s ↔ main board side 152 frames/s, all forwarded, 0 TX errors. Menus, PIN, fault history and the Help screen (which fetches the main board's version through the gateway) all normal. Switching the relays in caused no errors. Power cycling is clean: the relays drop at power-off and it boots in bypass.
@@ -81,6 +88,7 @@ The CAN pair is cut near the display connector and joined with lever connectors:
 7. **Release:** hold off → driving 16 s later and mowing. Releasing the hold is how you send it back out. ✅
 8. **Mowing through the gateway:** 3½ min plain forwarding, then hold → homed (it missed the dock once and found it on the second lap, which looks like a normal miss) → docked and charging. ✅
 9. **About an hour in circuit** (menus, timer edits, PIN, docked hold, release, mowing, homing, docking, power-off): **no new entries in the fault log**, 0 TX errors, never dropped to bypass.
+10. **A full day in circuit (11 Dec 2026, firmware 6 → 7 by OTA):** mowing, a spiral cut, paused/resumed, many STOP/Enter presses, a 1½-hour docked soak under hold, and about a dozen send-homes from HA and the keypad. **Zero faults in the mower's log, 0 TX errors all day.** Kiosk mode changes act in under a second. The few late display frames were the display redrawing on key presses, plus two gateway-side blips of ~0.2 s exactly at Home Assistant API reconnects (harmless; no fault).
 
 So **the main board obeys a rewritten 0x080**, with no cover-close needed, on and off the dock.
 
@@ -97,8 +105,14 @@ Firmware 6 also adds an "External antenna" switch (GPIO14 high = U.FL socket), r
 **At the dock** (the weakest spot, mower fully enclosed, external antenna): **−53 to −56 dBm**, against −86 to −93 dBm before. About 35 dB better, and well clear of trouble; no extra access point needed.
 **Furthest point of the garden** (signal through two external walls, internal stud walls and a fridge): **−67 to −69 dBm**. Fine everywhere.
 
+## Missed dockings: it was the boundary wire
+Watching every homing closely for the first time, the mower sometimes followed the wire home, drove past the dock and did another lap (once four laps / 18 minutes). It happened with the hold, with the mimic on and off, and its own return history showed 10- and 11-minute returns from before, so it wasn't the gateway. It follows the wire home at an offset (here about one and a half mower-widths inside) and has to sense the dock in time to step onto the wire; a weak or patchy loop signal makes it miss that cue.
+
+The cause: an old "temporary" repair in the boundary wire — a standard lever connector, two years in the ground. One wire fell out at a touch, the other was corroded, and the connector was packed with soil (a leakage path to earth when wet). Replaced with a **gel-filled boundary-wire connector**, corroded wire cut back to clean copper: **5 out of 5 first-time dockings** straight afterwards.
+
+Also learned: the station switches the wire signal **off** while the mower sits on it (its signal check shows level 1, all sensors "lost", station OFF on the dock; level 10 as soon as it's lifted off), and 0x091 reads 12 / 12 at that moment — so 12 means "no signal", not "strong".
+
 ## Still to do
-- Re-measure Wi-Fi at the dock and far lawn with GPIO3 fixed; optionally try an external U.FL antenna.
+- Publish the firmware 7 YAML (with the next flash).
 - Fault codes: capture lifted / tilt / obstruction while mowing and rebuild the 3A0xx code in HA (see [`can-decode.md`](can-decode.md)).
-- Weather-smart automations on top of the hold helper.
 - Conformal coat and a proper PCB after a season on the stripboard.

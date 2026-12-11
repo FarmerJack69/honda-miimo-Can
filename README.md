@@ -2,7 +2,7 @@
 
 **Make a "dumb" Honda Miimo HRM310 / HRM520 robot mower work with Home Assistant: a small ESP32 CAN gateway inside the mower, plus weather-smart mowing.**
 
-> ✅ **Status (Dec 2026): working end to end on our HRM310.** A two-port CAN gateway between the display and the main board lets Home Assistant keep the mower on its dock, send it home mid-mow and let it back out, and reads battery, state and charging. No comms faults since gateway firmware 4; Home Assistant takes back control automatically after the mower restarts. On top of that, a **weather brain** keeps it in when it's raining, still drying or dewy and explains why, with an **optional** camera check of a wet patio via an image AI.
+> ✅ **Status (Dec 2026): working end to end on our HRM310.** A two-port CAN gateway between the display and the main board lets Home Assistant keep the mower on its dock, send it home mid-mow and let it back out, and reads battery, state and charging. No comms faults since gateway firmware 4 — on 11 Dec 2026 it ran a full day in circuit (mowing, a spiral cut, pauses, dozens of STOP/Enter presses, an OTA flash, a 1½-hour docked hold and many send-homes) with **zero faults in the mower's own log and zero TX errors**. Home Assistant takes back control automatically after the mower restarts. On top of that, a **weather brain** keeps it in when it's raining, still drying or dewy and explains why, with an **optional** camera check of a wet patio via an image AI.
 >
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Honda. You modify your own mower at your own risk.
 
@@ -58,6 +58,8 @@ Termination measured: ~120 Ω inside the display, ~123 Ω looking into the harne
 - **Comms errors fixed in firmware 4** (Wi-Fi power saving off, no reboot on Wi-Fi drop-outs): about an hour in circuit with nothing new in the fault log. The occasional late display frame turned out to be the display itself pausing.
 - **Wi-Fi fixed in firmware 6:** the XIAO ESP32-C6's RF switch (GPIO3) must be driven low; that alone gave ~20 dB. An optional external antenna (U.FL, switchable from Home Assistant, auto-fallback) adds ~6 dB. Now −53 dBm at the dock and −67…−69 dBm at the far end of the garden, with the gateway sealed inside the mower.
 - **A full day in circuit** (menus, timer edits, docked hold, release, mowing, hold mid-mow, homing, docking, lift alarm, switch-off): no comms faults in the mower's fault log.
+- **Firmware 7 (11 Dec 2026): the hold now matches a real keypad "Stay" exactly.** Besides the command frame (0x080), the display also tells the main board which screen it is showing (0x300 page 06). A genuine keypad Stay shows screen 0x14; our hold used to leave the display's own screen ID (e.g. 0x07) in place. The gateway now rewrites that one byte to 0x14 as well, but only while it is actively holding, so on the bus the hold is indistinguishable from someone pressing Home → Stay on the keypad. It **didn't change how the mower behaves** (it already obeyed 0x080), but it removes the last difference from the OEM sequence, so we leave it on. It's a hidden config switch in Home Assistant ("Hold: mimic keypad Stay screen") that you'd only turn off for A/B debugging. Firmware 7 also adds paused / spiral-cut / wheel / blade / boundary-signal sensors — see [`docs/gateway.md`](docs/gateway.md).
+- **Missed dockings were the boundary wire, not the gateway.** Watching homings closely for the first time, the mower sometimes drove past the dock and did another lap (about one homing in three that evening, with and without the extra rewrite). The cause turned out to be an old "temporary" repair: a standard lever connector in the boundary wire, two years in the ground, corroded and packed with soil — leaking to earth when wet and weakening the loop signal. Replaced with a gel-filled boundary-wire connector: **5 out of 5 first-time dockings straight after.** If your Miimo misses the dock in wet weather, check the wire joints.
 - **Fault codes** (3A0xx) aren't sent as numbers: the main board sends raw sensor states plus one "warning active" flag, and the display works out the code. See [`docs/can-decode.md`](docs/can-decode.md).
 
 Full details: [`docs/gateway.md`](docs/gateway.md).
@@ -81,7 +83,7 @@ Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
 | 0x300 | Multiplexed status (byte 0 = page). Page 06 b6 = display screen / state ID. |
 | 0x301 | Main-board activity: ready / blades / drive / homing / charging, bump and lift sensors, collision events. |
 | 0x321 | **Battery**: voltage ×100, current, %, dock voltage, (temperature?). |
-| 0x091 | Boundary-wire signal levels. |
+| 0x091 | Boundary-wire signal levels (12 = **no signal**, e.g. on the dock, where the station switches the wire off). |
 | 0x501 | ASCII software version. |
 
 Notable: **the display unit owns the mowing schedule.** Timer edits never appear on the bus; at slot boundaries the display changes 0x080 b1 by itself and the main board follows, with no cover-close needed.
@@ -95,6 +97,8 @@ Measured with an edge log on a C6 logger: everything runs off a fixed **20 ms cy
 
 ## Hidden service/test menu
 From the main menu: press **Home** (just beeps), type **2 4 7**, press **Enter** → a spanner menu with motor, sensor, alarm, display and keypad tests, signal check, tilt calibration and activation counters. While a test screen is open 0x080 b1 = 0x48. ⚠️ Don't calibrate tilt with the mower tilted.
+
+**Home, 2 4 9, Enter** (used 11 Dec 2026) opened the history/statistics pages: return and cutting history (last 10 runs), activation counts (lift, bump, tilt, rollover, manual stop, charge cycles), operating time (cutting by mode and pattern, moving, homing, charging, powered up) and a signal check (level, left/right/rear area sensors in/out/lost, station on/off). Entering it sets the service flag in 0x301 b7 (0x80). Pressing Enter on a fault-log entry shows its name: **3A011 = Mower Lifted, 3A037 = Outside Boundary**, the comms codes = Communication Fault. Useful baseline from ours: 63 h homing over 1,635 charge cycles ≈ 2.3 min per return.
 
 ## Lessons learned: the service port
 We started here. It's the easy way to **read** the bus, but it **can't control** the mower — kept for anyone who wants a read-only sniffer, and as a record of what didn't work.
@@ -193,6 +197,7 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 - [x] Home Assistant takes back control automatically after the mower restarts
 - [x] Wi-Fi: drive the XIAO C6's RF switch (GPIO3 low), optional external antenna
 - [x] **Weather-smart mowing, phase 1** (forecast only): stays home in rain, waits for the grass to dry, cuts before long wet spells, explains why — [docs/weather-brain.md](docs/weather-brain.md)
+- [x] Gateway firmware 7: hold mimics the keypad Stay screen exactly; paused, spiral-cut, wheel, blade and boundary-signal sensors
 - [x] Weather phase 2 (optional): camera check of the patio via an image LLM, early starts when it's already dry, calibration buttons — [docs/camera-check.md](docs/camera-check.md)
 - [ ] Weather phase 3: rain sensor (already supported, just name the entity)
 - [ ] Rebuild fault codes in HA; `lawn_mower` entity

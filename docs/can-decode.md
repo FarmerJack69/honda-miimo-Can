@@ -40,9 +40,10 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 |---|---|
 | 0x00 | Stopped / error — **also shown on the PIN screen** |
 | 0x02 | Waiting for next timer (seen in the garage too, so not "docked") |
+| 0x05 | Boundary turn (about 10 s after a spiral cut ends) |
 | 0x06 | Mowing |
 | 0x07 | **Homing** (incl. homing triggered by the gateway's hold) |
-| 0x09 | ~0.6 s as the charge contacts make |
+| 0x09 | **Paused — "press Enter to start"** (after STOP; the lid can be shut, only Enter restarts it). Also seen briefly as the charge contacts make. |
 | 0x0A | Waiting to charge to 100 % (Auto) |
 | 0x0D | Auto, outside timer slot |
 | 0x13 | Menu / Home options |
@@ -60,7 +61,9 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 | Docked, charging | `82 11 … 21 00` | 0x10 | 0x20 charging |
 | Cover open / STOP | `02 C1 … 01 00` | 0xC0 | 0x01 |
 - b0 bit 0x80 = **charging** (it clears when charging finishes even though the mower is still on the contacts). For "on dock" use the dock voltage in 0x321 (> ~20 V).
-- **b2** = bump sensor (0x01 / 0x03) or lift sensor (0x0C). **b7** = event: 0x02 collision, 0x01 lift.
+- **b2** = bump sensor (0x01 / 0x03) or lift sensor (0x0C); **0x80 = spiral cut** (long-grass mode: on ~8 s into long grass, off when it reaches the boundary, then a ~10 s boundary turn). **b7** = event: 0x02 collision, 0x01 lift; **0x80 = service/test mode** (also set while in the Home 2 4 9 menus).
+- **b6 bit 0x08 = following the boundary wire.** 0x0C = drive + wire-follow (outbound to a start point, blades off); 0x14 = homing, looking for the wire; **0x1C = homing on the wire**; 0x0E briefly after a spiral.
+- **b4–b5** (16-bit): undecoded. Only changes while docked, not at every docking, and is not monotonic (seen 0 → 10000 → 19 → 477 → 479 → 0 in one evening). Grew a lot after an 18-minute multi-lap homing and little after short runs — looks like a per-session figure for something during runs.
 - Lifting with the cover open only sets b2 = 0x0C (no lift event, no alarm). The lift alarm only arms while active.
 
 ## 0x081 / 0x090 / 0x3A0
@@ -72,6 +75,10 @@ The display shows and logs codes like 3A037 (outside loop) or 3A011 (lifted), bu
 Working conclusion: **the main board sends raw sensor states plus one general "warning active" flag, and the display derives the code itself** (the comms codes 3A031 / 3A071 are logged separately by each end). So a code can be reconstructed in Home Assistant from the warning flag plus whichever sensor is active. **Lifted off the dock (3A011 logged):** the mower was docked and charging (cover then opened with STOP), then lifted. 0x301 b2 went 0x0D → 0x0C (lift switches + bump bit). Eight seconds later the alarm fired: **0x081 and 0x3A0 b1 → 0x22** (the 0x02 "lifted" bit on top of 0x20 cover open), with the buzzer bit (0x301 b1 0x08) on steady, and screen ID 0x00. The warning flag (b3 0x80) did **not** come on. Setting it down cleared the lift switches and then the alarm, and 3A011 was in the fault log. So different warnings use different bits: outside loop = b3 0x80, lifted = b1 0x02. (The display briefly showed an obstruction message during the lift, so the bump bit may contribute.)
 
 Still to capture while mowing: tilt, upside down, obstruction.
+
+Fault names as the display shows them (press Enter on a fault-log entry): **3A011 = Mower Lifted**, **3A037 = Outside Boundary**, comms codes (3A031 / 3A071) = **Communication Fault**. The log holds the last 20 entries.
+
+**Paused:** STOP then closing the lid leaves 0x080 b1 = 0x00 (screen 0x09). The repeating double beeps while paused come from the display only (nothing on the bus), charging continues, and only Enter restarts it — mid-wire it then starts cutting on the spot.
 
 ## 0x321 — battery and charging
 | Bytes | Meaning |
@@ -85,7 +92,7 @@ Still to capture while mowing: tilt, upside down, obstruction.
 ## Others
 | ID | Notes |
 |---|---|
-| 0x091 | Boundary-wire signal: docked `01 00 0C 0C 01 xx xx xx`; off the dock b2/b3 drop from 0C to 01–08 and vary while mowing. |
+| 0x091 | Boundary-wire signal: docked `01 00 0C 0C 01 xx xx xx`; b2/b3 vary 1–12 while moving. **0x0C (12) = no signal**: the station switches the wire off while the mower is docked (its own signal check then shows level 1 / all "lost" / station OFF). Exact scale still to map against the signal-check screen. |
 | 0x311 | b5 drifts (temperature?) |
 | 0x331 | b1 slowly rising (temperature or counter) |
 | 0x341 | Four 16-bit BE values (motor / sensor?) |
