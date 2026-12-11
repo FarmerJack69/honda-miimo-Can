@@ -61,7 +61,7 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 | Docked, charging | `82 11 … 21 00` | 0x10 | 0x20 charging |
 | Cover open / STOP | `02 C1 … 01 00` | 0xC0 | 0x01 |
 - b0 bit 0x80 = **charging** (it clears when charging finishes even though the mower is still on the contacts). For "on dock" use the dock voltage in 0x321 (> ~20 V).
-- **b2** = bump sensor (0x01 / 0x03) or lift sensor (0x0C); **0x80 = spiral cut** (long-grass mode: on ~8 s into long grass, off when it reaches the boundary, then a ~10 s boundary turn). **b7** = event: 0x02 collision, 0x01 lift; **0x80 = service/test mode** (also set while in the Home 2 4 9 menus).
+- **b2** = bump sensor (0x01 / 0x03) or lift sensor (0x0C); **0x80 = spiral cut** (long-grass mode: on ~8 s into long grass, off when it reaches the boundary, then a ~10 s boundary turn). **b7** = event: 0x02 collision, 0x01 lift; **0x80 = service/test mode** (also set while in the Home 2 4 7 service menu).
 - **b6 bit 0x08 = following the boundary wire.** 0x0C = drive + wire-follow (outbound to a start point, blades off); 0x14 = homing, looking for the wire; **0x1C = homing on the wire**; 0x0E briefly after a spiral.
 - **b4–b5** (16-bit): undecoded. Only changes while docked, not at every docking, and is not monotonic (seen 0 → 10000 → 19 → 477 → 479 → 0 in one evening). Grew a lot after an 18-minute multi-lap homing and little after short runs — looks like a per-session figure for something during runs.
 - Lifting with the cover open only sets b2 = 0x0C (no lift event, no alarm). The lift alarm only arms while active.
