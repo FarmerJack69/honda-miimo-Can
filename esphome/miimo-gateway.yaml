@@ -1,7 +1,25 @@
 # Board: Seeed Studio XIAO ESP32C6 (Seeed Studio)
 # Definition: definitions/boards/seeed_xiao_esp32c6/manifest.yaml
 #
-# Miimo gateway - FIRMWARE 6 (10 Dec 2026): firmware 5 + switchable external antenna.
+# Miimo gateway - FIRMWARE 8 (14 Dec 2026): firmware 7 + tidy-ups. Forwarding and hold logic UNCHANGED.
+#   - Gateway LED is no longer lit while in circuit (pointless inside Fred's sealed shell; HA shows
+#     'Gateway state'). The 'Gateway LED' light stays in HA for manual diagnostics only.
+#   - 'Hold: mimic keypad Stay screen' now defaults ON (RESTORE_DEFAULT_ON). Always leave it ON unless
+#     debugging (A/B docking tests).
+#   - API encryption key and fallback AP password moved to secrets.yaml.
+#   - Screen 0x05 = "Heading to start point" (following the wire out to a start point; not spiral-specific).
+#   - Screen 0x0A = "Charging" / "Charged" from the charging flag (was "Waiting to charge"; the display
+#     shows the same screen while charging and once full).
+# FW7 (11 Dec 2026): firmware 6 + paused / spiral sensors and more decoding.
+#   - Screen 0x09 relabelled "Paused (press Enter)" (was "Docking (contacts made)").
+#   - 'Fred paused (needs Enter)': cover closed (0x080 b0 & 0x7F == 0x01) with command 0x00 for > 5 s.
+#   - 'Fred spiral cut': 0x301 b2 bit 0x80 (main ECU spiral / long-grass mode, decoded 11 Dec).
+#   - Wheel speeds, blade speed (0x331), blade drive level (0x311 b2), boundary signal (0x091 b2/b3),
+#     every 2 s with delta filters so the recorder is not flooded. NOTE 0x091: 12 = no signal.
+#   - 'Hold: mimic keypad Stay screen' switch. While the hold is actually patching, it also rewrites
+#     0x300 page 06 b6 to 0x14 (Stay at home) in display->main frames, so the hold looks exactly like a
+#     keypad Home -> Stay. Off = firmware 6 behaviour.
+# FW6: firmware 5 + switchable external antenna.
 #   'External antenna' switch in HA: GPIO3 low (RF switch enabled), GPIO14 high = U.FL socket, low = onboard
 #   ceramic. Remembered across boots. SAFETY: if Wi-Fi has been down for 90 s while on external (e.g. no
 #   antenna plugged in), it reverts to the onboard antenna by itself.
@@ -24,7 +42,8 @@
 # HOLD AT HOME (switch, off at boot; HA owns the state): in display->main frames ID 0x080 only, replace
 #   b1..b6 with the genuine Stay pattern 02 03 3A 00 00 00 (keep b0 = UI/cover flags, b7 = key code).
 #   Never patches when: cover not closed (b0 & 0x7F != 0x01), b1 == 0x00 (stopped) or 0x48 (test mode),
-#   b2 == 0x02 (PIN screen), or the main ECU reports service mode (0x301 b7 & 0x80). Never touches any other ID.
+#   b2 == 0x02 (PIN screen), or the main ECU reports service mode (0x301 b7 & 0x80). Never touches any other ID
+#   (FW7: except 0x300 p06 b6 when the mimic switch is on).
 #   Only ever patches TOWARDS Stay; turning it off = Fred's own mode again.
 # Board: Fred gateway stripboard (draft 1, as built 9 Dec). XIAO at columns 27/33, USB to the row-Y edge.
 # Both buses NORMAL mode (the gateway ACKs on both segments). Every standard (11-bit) frame received on
@@ -33,7 +52,7 @@
 # 2c: Restart button; after a TX-error drop to bypass the gateway reboots itself (clears any stuck resend).
 # Relays: off at boot (R6 + ALWAYS_OFF). Turned on from HA only if the supply is > 7 V.
 #   Drop to bypass on: HA off, supply < 6 V, 20 consecutive TX failures on either side (then reboot after 3 s),
-#   optional silence watchdog (off by default - on the bench only one side talks).
+#   optional silence watchdog (off by default - on the bench only one side talks; keep it ON in Fred).
 # RULE: switch to bypass (relays off) BEFORE any OTA flash.
 # Note: in bypass the transceivers are behind the relays' NO contacts and hear nothing, so the
 #   switch-in cannot be timed to a frame gap. Expect a one-off disturbance at switch-in.
@@ -70,7 +89,7 @@ logger:
 api:
   reboot_timeout: 0s          # FW4: never reboot just because HA is unreachable
   encryption:
-    key: !secret api_encryption_key
+    key: !secret miimo_gateway_api_key
 
 ota:
   - platform: esphome
@@ -82,7 +101,7 @@ wifi:
   reboot_timeout: 0s          # FW4: never reboot on a long Wi-Fi drop out
   ap:
     ssid: Miimo Gateway Fallback Hotspot
-    password: !secret fallback_ap_password
+    password: !secret miimo_gateway_ap_password
 
 captive_portal:
 
@@ -165,6 +184,34 @@ globals:
   - id: f301_b6
     type: int
     initial_value: '-1'
+  - id: f301_b2                # FW7: bump / lift switches + 0x80 spiral cut
+    type: int
+    initial_value: '-1'
+  # FW7: motors and boundary signal
+  - id: m331_flags             # 0x331 b0: 0x01 R fwd, 0x02 R rev, 0x04 L fwd, 0x08 L rev, 0x10/0x20 blade
+    type: int
+    initial_value: '-1'
+  - id: m331_r                 # 0x331 b2-b3 right wheel speed
+    type: int
+    initial_value: '-1'
+  - id: m331_l                 # 0x331 b4-b5 left wheel speed
+    type: int
+    initial_value: '-1'
+  - id: m331_blade             # 0x331 b6-b7 blade speed
+    type: int
+    initial_value: '-1'
+  - id: m311_blade             # 0x311 b2 blade drive level
+    type: int
+    initial_value: '-1'
+  - id: m091_b2                # 0x091 b2 boundary signal 1
+    type: int
+    initial_value: '-1'
+  - id: m091_b3                # 0x091 b3 boundary signal 2
+    type: int
+    initial_value: '-1'
+  - id: mimic_patched          # FW7: 0x300 p06 frames patched to 0x14 (rate counter)
+    type: uint32_t
+    initial_value: '0'
   # FW4: battery / dock (0x321)
   - id: batt_cv                # battery volts x100
     type: int
@@ -269,11 +316,22 @@ canbus:
                 else if (can_id == 0x3A0) id(raw3a0) = r;
                 else id(raw301) = r;
               }
+              if (x.size() == 8) {   // FW7: motors / boundary signal, whichever side they come from
+                if (can_id == 0x091) { id(m091_b2) = x[2]; id(m091_b3) = x[3]; }
+                else if (can_id == 0x331) { id(m331_flags) = x[0]; id(m331_r) = (x[2] << 8) | x[3]; id(m331_l) = (x[4] << 8) | x[5]; id(m331_blade) = (x[6] << 8) | x[7]; }
+                else if (can_id == 0x311) { id(m311_blade) = x[2]; }
+              }
               if (can_id == 0x300 && x.size() == 8 && x[0] == 0x06) {
                 id(disp_screen) = x[6];
                 uint64_t r = 0;
                 for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
                 id(raw300p06) = r;
+                // FW7: while the hold is actually patching 0x080, show the main ECU the keypad Stay screen
+                if (id(mimic_stay_screen).state && id(hold_at_home).state && id(in_circuit)
+                    && millis() - id(patched_last_ms) < 500) {
+                  out[6] = 0x14;
+                  id(mimic_patched)++;
+                }
               }
               if (!id(in_circuit)) return;
               auto err = id(can_b)->send_data(can_id, false, remote_transmission_request, out);
@@ -309,7 +367,12 @@ canbus:
               }
               if (can_id == 0x301 && x.size() == 8) {
                 id(svc_mode) = (x[7] & 0x80) != 0;
-                id(f301_b0) = x[0]; id(f301_b1) = x[1]; id(f301_b6) = x[6];
+                id(f301_b0) = x[0]; id(f301_b1) = x[1]; id(f301_b2) = x[2]; id(f301_b6) = x[6];
+              }
+              if (x.size() == 8) {   // FW7: motors / boundary signal
+                if (can_id == 0x091) { id(m091_b2) = x[2]; id(m091_b3) = x[3]; }
+                else if (can_id == 0x331) { id(m331_flags) = x[0]; id(m331_r) = (x[2] << 8) | x[3]; id(m331_l) = (x[4] << 8) | x[5]; id(m331_blade) = (x[6] << 8) | x[7]; }
+                else if (can_id == 0x311) { id(m311_blade) = x[2]; }
               }
               if (can_id == 0x321 && x.size() == 8) {
                 id(batt_cv) = (x[1] << 8) | x[2];
@@ -342,10 +405,12 @@ output:
     pin: GPIO22               # D4 -> R5 -> Q1 base
 
 light:
+  # FW8: no longer driven by the relays (sealed inside Fred, nobody can see it). Manual diagnostics only.
   - platform: binary
     id: gw_led
-    name: "Gateway LED"       # lit while the gateway is in circuit
+    name: "Gateway LED"
     output: user_led_out
+    restore_mode: ALWAYS_OFF
 
 script:
   - id: go_bypass
@@ -359,7 +424,6 @@ script:
           id(gw_state) = reason;
           if (reason != 0) ESP_LOGW("gateway", "Dropped to bypass, reason %d", reason);
       - output.turn_off: relay_drive
-      - light.turn_off: gw_led
       # TX errors mean a forwarded frame nobody ACKs; the TWAI controller would resend it forever.
       # Relays are already out (Fred is stock), so reboot to clear it. HA keeps the "Bypass (TX errors)"
       # state in history; the relays stay out after the reboot (ALWAYS_OFF) until HA turns them on again.
@@ -413,7 +477,6 @@ switch:
                 id(txerr_run) = 0;
                 id(relay_on) = true;
             - output.turn_on: relay_drive
-            - light.turn_on: gw_led
             - delay: 20ms           # let the contacts settle before forwarding
             - lambda: |-
                 if (id(relay_on)) {
@@ -438,6 +501,16 @@ switch:
     icon: mdi:home-lock
     optimistic: true
     restore_mode: ALWAYS_OFF
+
+  # FW7/FW8: while holding, also rewrite 0x300 p06 b6 to 0x14 (keypad Stay screen) so HA's hold matches a
+  # real keypad Stay exactly. Always leave ON unless debugging (A/B docking tests). Hidden in HA.
+  - platform: template
+    id: mimic_stay_screen
+    name: "Hold: mimic keypad Stay screen"
+    icon: mdi:monitor-shimmer
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
 
   # FW6: antenna select. On = external U.FL antenna, off = onboard ceramic. Remembered across boots.
   - platform: gpio
@@ -584,6 +657,13 @@ sensor:
     lambda: |-
       uint32_t c = id(patched); id(patched) = 0; return c / 10.0f;
   - platform: template
+    name: "Patched 0x300 Stay screen frames/s"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      uint32_t c = id(mimic_patched); id(mimic_patched) = 0; return c / 10.0f;
+  - platform: template
     name: "Display mode byte (0x080 b1)"
     accuracy_decimals: 0
     update_interval: 2s
@@ -604,6 +684,65 @@ sensor:
     filters:
       - delta: 0.5
     lambda: 'return id(disp_screen) < 0 ? NAN : (float) id(disp_screen);'
+  # FW7: motors and boundary signal (every 2 s, only on a real change)
+  - platform: template
+    name: "Right wheel speed"
+    icon: mdi:tire
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 100
+    lambda: |-
+      if (id(m331_r) < 0) return NAN;
+      return (id(m331_flags) & 0x02) ? -(float) id(m331_r) : (float) id(m331_r);
+  - platform: template
+    name: "Left wheel speed"
+    icon: mdi:tire
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 100
+    lambda: |-
+      if (id(m331_l) < 0) return NAN;
+      return (id(m331_flags) & 0x08) ? -(float) id(m331_l) : (float) id(m331_l);
+  - platform: template
+    name: "Blade speed"
+    icon: mdi:fan
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 50
+    lambda: 'return id(m331_blade) < 0 ? NAN : (float) id(m331_blade);'
+  - platform: template
+    name: "Blade drive level"
+    icon: mdi:fan-chevron-up
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 1
+    lambda: 'return id(m311_blade) < 0 ? NAN : (float) id(m311_blade);'
+  - platform: template
+    name: "Boundary signal 1"
+    icon: mdi:signal-variant
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 0.5
+    lambda: 'return id(m091_b2) < 0 ? NAN : (float) id(m091_b2);'
+  - platform: template
+    name: "Boundary signal 2"
+    icon: mdi:signal-variant
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters:
+      - delta: 0.5
+    lambda: 'return id(m091_b3) < 0 ? NAN : (float) id(m091_b3);'
   # FW4 latency (worst value in each 10 s window, ms) + late-frame totals since boot
   - platform: template
     name: "Max loop gap (10 s)"
@@ -688,7 +827,8 @@ text_sensor:
       int b = id(disp_b1);
       if (b < 0) return {"Unknown"};
       bool cover = (id(disp_b0) & 0x08) != 0;
-      if (cover || b == 0x00) return {"Cover open / stopped"};
+      if (cover) return {"Cover open / stopped"};
+      if (b == 0x00) return {"Paused (press Enter)"};
       if (b == 0x21) return {"Auto (in timer slot)"};
       if (b == 0x24) return {"Auto (outside slot)"};
       if (b == 0x02) return {"Home: stay / go home"};
@@ -706,10 +846,12 @@ text_sensor:
         case -1: return {"Unknown"};
         case 0x00: return {"Stopped / error"};
         case 0x02: return {"Waiting for timer"};
+        case 0x05: return {"Heading to start point"};   // FW8: following the wire out to a start point
         case 0x06: return {"Mowing"};
         case 0x07: return {"Homing"};
-        case 0x09: return {"Docking (contacts made)"};
-        case 0x0A: return {"Waiting to charge"};
+        case 0x09: return {"Paused (press Enter)"};
+        case 0x0A:   // FW8: same screen while charging and once full - split on the charging flag (0x301 b6 0x20)
+          return (id(f301_b6) >= 0 && (id(f301_b6) & 0x20) != 0) ? std::string("Charging") : std::string("Charged");
         case 0x0D: return {"Auto, outside slot"};
         case 0x13: return {"Home menu"};
         case 0x14: return {"Stay at home / homing"};
@@ -799,6 +941,18 @@ binary_sensor:
     name: "Fred charging"
     device_class: battery_charging
     lambda: 'return id(f301_b6) >= 0 && (id(f301_b6) & 0x20) != 0;'
+  # FW7: paused after STOP with the lid shut - only Enter restarts him (HA cannot)
+  - platform: template
+    name: "Fred paused (needs Enter)"
+    icon: mdi:pause-circle-outline
+    lambda: 'return id(disp_b0) >= 0 && (id(disp_b0) & 0x7F) == 0x01 && id(disp_b1) == 0x00;'
+    filters:
+      - delayed_on: 5s
+  # FW7: main ECU spiral cut (long grass), 0x301 b2 bit 0x80
+  - platform: template
+    name: "Fred spiral cut"
+    icon: mdi:rotate-orbit
+    lambda: 'return id(f301_b2) >= 0 && (id(f301_b2) & 0x80) != 0;'
   - platform: template
     name: "Fred service mode"
     entity_category: diagnostic
