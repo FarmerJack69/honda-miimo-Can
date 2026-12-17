@@ -40,12 +40,13 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 |---|---|
 | 0x00 | Stopped / error — **also shown on the PIN screen** |
 | 0x02 | Waiting for next timer (seen in the garage too, so not "docked") |
-| 0x05 | Boundary turn (about 10 s after a spiral cut ends) |
+| 0x05 | Heading to a start point (following the wire out; also seen for ~10 s after a spiral cut) |
 | 0x06 | Mowing |
 | 0x07 | **Homing** (incl. homing triggered by the gateway's hold) |
 | 0x09 | **Paused — "press Enter to start"** (after STOP; the lid can be shut, only Enter restarts it). Also seen briefly as the charge contacts make. |
-| 0x0A | Waiting to charge to 100 % (Auto) |
+| 0x0A | On the dock: charging or charged (the same screen either way; split them with the charging flag, 0x301 b6 0x20). Off the dock it also shows while idle (e.g. switched on outside the wire) and flashes for a second at a time while moving, so check the dock voltage first. |
 | 0x0D | Auto, outside timer slot |
+| 0x10 | Menus / fault history being browsed |
 | 0x13 | Menu / Home options |
 | 0x14 | Stay at home selected / homing |
 | 0x15 | Restart on next timer selected |
@@ -68,6 +69,10 @@ Cover close: b0 goes 0x89/0x8D → 0x81 (b1 set) → 0x01.
 
 ## 0x081 / 0x090 / 0x3A0
 b1 0x20 = cover open, 0x02 = lifted. 0x081 and 0x3A0 b3 0x80 = warning active ("Outside loop", "Mower lifted").
+- **Read the lid from 0x081 b1 0x20**, not from 0x080 b0 bit 0x08: the display also sets that bit after a lift alarm with the lid shut (seen 17 Dec 2026, b0 = 0x85 / 0x8D, lid shut).
+- **Lift alarm: use 0x3A0 b1 0x02.** In 0x081 the 0x02 bit lasted only ~0.8 s; 0x3A0 keeps it until Enter or the lid is opened.
+- **0x3A0 is sent only when something changes** and is all zeros when nothing is wrong, so after a clean power-up it may not appear at all until the first warning. Treat "not seen yet" as "no alarm".
+- Lid shut, lifted while stopped off the wire: the lift alarm raised its own buzzer and screen ID 0x00 even with the boundary warning already active.
 
 ### Where do the 3A0xx fault codes come from? (Dec 2026)
 The display shows and logs codes like 3A037 (outside loop) or 3A011 (lifted), but **no code number has been seen on the bus**. Switching on outside the boundary and entering the PIN set **0x081 and 0x3A0 b3 = 0x80** at the same instant, with 0x301 b1 toggling the buzzer bit (0x08) for the beeps — no 0x37 anywhere. Lifting the mower while it is idle only changes the raw lift switches (0x301 b2 0x04 / 0x0C) and raises no warning; the lift alarm only arms while the mower is active.
@@ -76,7 +81,9 @@ Working conclusion: **the main board sends raw sensor states plus one general "w
 
 Still to capture while mowing: tilt, upside down, obstruction.
 
-Fault names as the display shows them (press Enter on a fault-log entry): **3A011 = Mower Lifted**, **3A037 = Outside Boundary**, comms codes (3A031 / 3A071) = **Communication Fault**. The log holds the last 20 entries.
+Fault names as the display shows them (press Enter on a fault-log entry): **3A011 = Mower Lifted**, **3A037 = Outside Boundary**, comms codes (3A031 / 3A071) = **Communication Fault**. The log holds the last 20 entries. The detail page also gives each entry a class: comms errors are a **Fault**, outside boundary a **Warning**, lifted a **Caution**. 3A071 is logged by the display (it lost the main board), 3A031 by the main board.
+
+**Switching off:** after about 30 minutes with no key press and off the dock the mower switches itself off, and the +8 V rail drops to 0 V at once. 0x080 b2 bit 0x80 was seen once after a manual Off, but not before a timeout switch-off (the gateway loses power in the same instant), so it can't be used as an early warning.
 
 **Paused:** STOP then closing the lid leaves 0x080 b1 = 0x00 (screen 0x09). The repeating double beeps while paused come from the display only (nothing on the bus), charging continues, and only Enter restarts it — mid-wire it then starts cutting on the spot.
 

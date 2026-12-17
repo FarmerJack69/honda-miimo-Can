@@ -11,14 +11,14 @@ Every 5 minutes, and whenever an input changes:
 - **Drying time** = a base time (default 2 h) × a factor from the current weather: +0.5 at ≥ 95 % humidity (+0.25 at ≥ 85 %), +0.3 below 8 °C (−0.2 above 18 °C), −0.15 with wind ≥ 10 mph, −0.25 with solar PV ≥ 1.5 kW (−0.1 at ≥ 0.5 kW). Clamped to 0.5–2.5×.
 - **Morning dew**: it stays home until a dew-clear time that slides with the day's forecast high: 09:00 at 18 °C or warmer, 11:00 at 10 °C or colder, in between pro rata. A clear night (forecast 00:00–07:00) adds 30 min and a cloudy one takes 30 min off. Rounded to 15 min, so 09:00–11:30. All five numbers are helpers. This replaces moving the mower's own timer later as the season cools; if rain-drying ends before the dew time, the reason says so ("dry by about 01:00, then the morning dew (high 6 °C, mixed night) keeps him in until 11:00").
 - In order: wet now → **stay home**; rain due within 75 min → **stay home**; morning dew → **stay home**; still drying but more than half dry with ≥ 3 wet hours in the next 6 h → **go** ("quick cut before the rain"); still drying → **stay home**; otherwise **free to mow**.
-- Modes (`input_select.fred_mode`): Weather-smart, Stay home today, Go out today, Stay home, Follow his timer, Hibernating. The "today" modes go back to Weather-smart at midnight; Hibernating switches on and off on two dates (day and month only).
+- Modes (`input_select.fred_mode`): Weather-smart, Stay home today, Go out today, Stay home, Follow his timer, Hibernating. The "today" modes go back to Weather-smart at midnight. **Hibernating is manual** (changed 17 Dec 2026, it used to switch on two dates): the mower winters in the garage and comes out when the weather allows, which no date can predict. It holds, skips the weather and camera checks and mutes all phone alerts except gateway faults.
 - A manual hold or release from the dashboard also sets the mode to Stay home today / Go out today, so the brain doesn't undo it.
 
 The result is published as an MQTT sensor, `sensor.fred_brain`: the state is the headline ("Staying home: grass drying"), and the attributes hold the reason sentence, the next change, a colour tone, and a 12-hour wet/drying/dry timeline for the dashboard.
 
 ## What you need
 - A weather entity with an hourly forecast (Met.no here). A separate automation already publishes `sensor.family_hub_hourly` with an `hours48` attribute: a list of `{t, c, temp, mm}` per hour, with rain converted to mm. Swap in your own source.
-- Helpers: `input_select.fred_mode`, `input_number.fred_drying_time`, `input_number.fred_rain_threshold`, `input_datetime.fred_last_rain`, `input_datetime.fred_hibernate_from`, `input_datetime.fred_wake_up_on`, `input_text.fred_rain_sensor` (type a rain sensor's entity id here, or leave blank), `schedule.fred_work_timer` (a copy of the keypad timer, e.g. 09:00–23:00; only used for the wording), `input_datetime.fred_dew_clear_warm_days` / `_cool_days` (time only), `input_number.fred_dew_warm_at`, `input_number.fred_cool_day_below` (the cold end), `input_number.fred_dew_clear_night_adds`.
+- Helpers: `input_select.fred_mode`, `input_number.fred_drying_time`, `input_number.fred_rain_threshold`, `input_datetime.fred_last_rain`, `input_text.fred_rain_sensor` (type a rain sensor's entity id here, or leave blank), `schedule.fred_work_timer` (a copy of the keypad timer, e.g. 09:00–23:00; only used for the wording), `input_datetime.fred_dew_clear_warm_days` / `_cool_days` (time only), `input_number.fred_dew_warm_at`, `input_number.fred_cool_day_below` (the cold end), `input_number.fred_dew_clear_night_adds`.
 - MQTT (for the published sensor). A solar PV power sensor is optional (it just reads as 0).
 
 ## The automation
@@ -142,9 +142,8 @@ actions:
         {%- set ctrl = is_state('input_boolean.fred_ha_control','on') -%}
         {%- set in_slot = is_state('schedule.fred_work_timer','on') -%}
         {%- set slot_next = state_attr('schedule.fred_work_timer','next_event') -%}
-        {%- set wake = states('input_datetime.fred_wake_up_on') | as_datetime(none) -%}
         {%- if mode == 'Hibernating' -%}
-          {%- set d = {'hold': true, 'plan': 'Hibernating', 'icon': 'mdi:snowflake', 'tone': 'blue', 'reason': 'Winter break. Fred stays on the dock until ' ~ (wake.strftime('%-d %B') if wake else 'spring') ~ '. No weather or camera checks.', 'next': 'Wakes ' ~ (wake.strftime('%-d %b') if wake else 'in spring')} -%}
+          {%- set d = {'hold': true, 'plan': 'Hibernating', 'icon': 'mdi:snowflake', 'tone': 'blue', 'reason': 'Winter break. Fred is packed away until you bring him back out and change the mode. No camera checks.', 'next': 'Until you change it'} -%}
         {%- elif mode == 'Stay home' -%}
           {%- set d = {'hold': true, 'plan': 'Staying home', 'icon': 'mdi:home-lock', 'tone': 'amber', 'reason': 'You set Stay home. Fred stays on the dock until you change the mode.', 'next': 'Until you change it'} -%}
         {%- elif mode == 'Stay home today' -%}
@@ -216,23 +215,9 @@ triggers:
   - trigger: time
     at: "00:00:30"
 actions:
+  - action: counter.reset          # only if you use the camera check
+    target: { entity_id: counter.fred_camera_checks_today }
   - choose:
-      - conditions:
-          - condition: template
-            value_template: >-
-              {{ now().strftime('%m-%d') == (states('input_datetime.fred_hibernate_from') | as_datetime(none) or now() - timedelta(days=400)).strftime('%m-%d') }}
-        sequence:
-          - action: input_select.select_option
-            target: { entity_id: input_select.fred_mode }
-            data: { option: Hibernating }
-      - conditions:
-          - condition: template
-            value_template: >-
-              {{ now().strftime('%m-%d') == (states('input_datetime.fred_wake_up_on') | as_datetime(none) or now() - timedelta(days=400)).strftime('%m-%d') }}
-        sequence:
-          - action: input_select.select_option
-            target: { entity_id: input_select.fred_mode }
-            data: { option: Weather-smart }
       - conditions:
           - condition: state
             entity_id: input_select.fred_mode

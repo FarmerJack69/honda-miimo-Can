@@ -60,6 +60,7 @@ Termination measured: ~120 Ω inside the display, ~123 Ω looking into the harne
 - **A full day in circuit** (menus, timer edits, docked hold, release, mowing, hold mid-mow, homing, docking, lift alarm, switch-off): no comms faults in the mower's fault log.
 - **Firmware 7 (11 Dec 2026): the hold now matches a real keypad "Stay" exactly.** Besides the command frame (0x080), the display also tells the main board which screen it is showing (0x300 page 06). A genuine keypad Stay shows screen 0x14; our hold used to leave the display's own screen ID (e.g. 0x07) in place. The gateway now rewrites that one byte to 0x14 as well, but only while it is actively holding, so on the bus the hold is indistinguishable from someone pressing Home → Stay on the keypad. It **didn't change how the mower behaves** (it already obeyed 0x080), but it removes the last difference from the OEM sequence, so we leave it on. It's a hidden config switch in Home Assistant ("Hold: mimic keypad Stay screen") that you'd only turn off for A/B debugging. Firmware 7 also adds paused / spiral-cut / wheel / blade / boundary-signal sensors — see [`docs/gateway.md`](docs/gateway.md).
 - **Firmware 8 (14 Dec 2026):** housekeeping only, no change to forwarding or the hold. The board LED no longer lights while in circuit (it's sealed inside the mower), the Stay-screen mimic switch defaults to on, the API key and fallback hotspot password come from `secrets.yaml` (`miimo_gateway_api_key`, `miimo_gateway_ap_password`), and two screen labels are clearer: 0x05 is **Heading to start point** (following the wire out to a remote start point) and 0x0A reads **Charging** or **Charged** from the charging flag.
+- **Firmware 9 (17 Dec 2026, ESPHome 2026.12.1):** correct lid / lift / warning status. The lid is read from its own bit (the old "cover" bit also sets after a lift alarm), plus new lid-open, lift-alarm, warning-active and switching-off sensors, off-dock screen labels and an optional raw boundary-signal logger. Same forwarding figures as firmware 8 on the new ESP-IDF 6.1.1 build, no faults. Details in [`docs/gateway.md`](docs/gateway.md).
 - **Missed dockings were the boundary wire, not the gateway.** Watching homings closely for the first time, the mower sometimes drove past the dock and did another lap (about one homing in three that evening, with and without the extra rewrite). The cause turned out to be an old "temporary" repair: a standard lever connector in the boundary wire, two years in the ground, corroded and packed with soil — leaking to earth when wet and weakening the loop signal. Replaced with a gel-filled boundary-wire connector: **5 out of 5 first-time dockings straight after.** If your Miimo misses the dock in wet weather, check the wire joints.
 - **Fault codes** (3A0xx) aren't sent as numbers: the main board sends raw sensor states plus one "warning active" flag, and the display works out the code. See [`docs/can-decode.md`](docs/can-decode.md).
 
@@ -69,6 +70,7 @@ Full details: [`docs/gateway.md`](docs/gateway.md).
 - **Control and restart handling:** helpers and three automations so Home Assistant re-applies hold after the mower restarts, remembers manual changes, and stands down if the gateway faults — [`docs/home-assistant.md`](docs/home-assistant.md).
 - **Weather brain** (forecast only, no extra hardware): modes (Weather-smart, Stay home today, Go out today, Stay home, Follow his timer, Hibernating), drying model, sliding morning-dew start, Predbat-style written plan and a 12-hour timeline published as an MQTT sensor — [`docs/weather-brain.md`](docs/weather-brain.md).
 - **Camera check (optional)** and "grass was wet / was fine" calibration buttons — [`docs/camera-check.md`](docs/camera-check.md).
+- **Phone alerts (optional):** lifted, stuck or paused, lost contact, gateway stepped aside, left the dock, back on the dock and plan changes, each with its own icon and colour. Chosen per person in a settings window (Off / On / Critical, critical for problems only), with quiet hours — [`docs/home-assistant.md`](docs/home-assistant.md#4-phone-alerts-optional).
 
 <img src="docs/images/dashboard-kiosk.jpg" alt="Fred's page on a kitchen wall kiosk" width="420"> <img src="docs/images/dashboard-settings.jpg" alt="Fred settings page" width="420">
 
@@ -80,7 +82,7 @@ Full notes: [`docs/can-decode.md`](docs/can-decode.md). Highlights:
 | ID | What |
 |---|---|
 | 0x080 | Display → main board. **b1 = command/mode** (bit-field: 0x20 Auto, 0x10 Manual, 0x01 mow, 0x02 go home, 0x04 wait for timer). **b7 = keypad**. b0 = UI flags (cover, PIN unlocked). |
-| 0x081 / 0x090 / 0x3A0 | Cover open (b1 0x20), lifted (b1 0x02), warning active (b3 0x80). |
+| 0x081 / 0x090 / 0x3A0 | Cover open (b1 0x20), lifted (b1 0x02; latched in 0x3A0 until Enter), warning active (b3 0x80). |
 | 0x300 | Multiplexed status (byte 0 = page). Page 06 b6 = display screen / state ID. |
 | 0x301 | Main-board activity: ready / blades / drive / homing / charging, bump and lift sensors, collision events. |
 | 0x321 | **Battery**: voltage ×100, current, %, dock voltage, (temperature?). |
@@ -200,6 +202,8 @@ Read-only diagnostic probe (UDS/KWP/OBD on 0x7DF and 0x7E0–0x7E7): **no reply 
 - [x] **Weather-smart mowing, phase 1** (forecast only): stays home in rain, waits for the grass to dry, cuts before long wet spells, explains why — [docs/weather-brain.md](docs/weather-brain.md)
 - [x] Gateway firmware 7: hold mimics the keypad Stay screen exactly; paused, spiral-cut, wheel, blade and boundary-signal sensors
 - [x] Gateway firmware 8: tidy-ups (LED off in circuit, mimic switch on by default, secrets moved out, clearer screen labels)
+- [x] Gateway firmware 9: correct lid / lift / warning sensors (ESPHome 2026.12)
+- [x] Phone alerts with per-person settings (optional)
 - [x] Weather phase 2 (optional): camera check of the patio via an image LLM, early starts when it's already dry, calibration buttons — [docs/camera-check.md](docs/camera-check.md)
 - [ ] Weather phase 3: rain sensor (already supported, just name the entity)
 - [ ] Rebuild fault codes in HA; `lawn_mower` entity

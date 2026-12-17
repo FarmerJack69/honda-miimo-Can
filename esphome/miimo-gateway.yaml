@@ -1,7 +1,18 @@
 # Board: Seeed Studio XIAO ESP32C6 (Seeed Studio)
 # Definition: definitions/boards/seeed_xiao_esp32c6/manifest.yaml
 #
-# Miimo gateway - FIRMWARE 8 (14 Dec 2026): firmware 7 + tidy-ups. Forwarding and hold logic UNCHANGED.
+# Miimo gateway - FIRMWARE 9 (17 Dec 2026): firmware 8 + correct lid / lift / warning status. Forwarding and
+#   hold logic UNCHANGED (status texts and sensors only).
+#   - The lid is now read from 0x081 b1 bit 0x20. 0x080 b0 bit 0x08 also sets after a lift alarm with the lid
+#     shut, so 'Fred mode' and 'Hold status' wrongly said "cover open".
+#   - New: Fred lid open, Fred lift alarm (0x3A0 b1 0x02, latched until Enter), Fred warning active
+#     (0x081 b3 0x80), Fred switching off (0x080 b2 0x80, about 2 min before the power goes).
+#   - 'Fred paused (needs Enter)' also works when he is stopped with a fault (b0 = 0x85 / 0x8D, lid shut).
+#   - Screen 0x0A = Charging / Charged only on the dock. Off the dock it flashes while moving (now shown as
+#     what he is doing) or means idle ("No boundary signal" / "Idle, off the dock").
+#   - Raw 0x3A0 is published when it is all zeros too (before, it stuck at its last non-zero value).
+#   - 'Log raw boundary frames' switch (off at boot) publishes raw 0x091 for the boundary-wire calibration.
+# FW8 (14 Dec 2026): firmware 7 + tidy-ups.
 #   - Gateway LED is no longer lit while in circuit (pointless inside Fred's sealed shell; HA shows
 #     'Gateway state'). The 'Gateway LED' light stays in HA for manual diagnostics only.
 #   - 'Hold: mimic keypad Stay screen' now defaults ON (RESTORE_DEFAULT_ON). Always leave it ON unless
@@ -252,6 +263,13 @@ globals:
   - id: raw301
     type: uint64_t
     initial_value: '0'
+  # FW9
+  - id: seen_3a0               # 0x3A0 is all zeros when nothing is wrong, so 0 cannot mean "not seen"
+    type: bool
+    initial_value: 'false'
+  - id: raw091
+    type: uint64_t
+    initial_value: '0'
   # FW6: antenna fallback
   - id: wifi_down_since_ms
     type: uint32_t
@@ -313,11 +331,16 @@ canbus:
                 uint64_t r = 0;   // FW5: capture whichever side these come from
                 for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
                 if (can_id == 0x081) id(raw081) = r;
-                else if (can_id == 0x3A0) id(raw3a0) = r;
+                else if (can_id == 0x3A0) { id(raw3a0) = r; id(seen_3a0) = true; }
                 else id(raw301) = r;
               }
               if (x.size() == 8) {   // FW7: motors / boundary signal, whichever side they come from
-                if (can_id == 0x091) { id(m091_b2) = x[2]; id(m091_b3) = x[3]; }
+                if (can_id == 0x091) {
+                  id(m091_b2) = x[2]; id(m091_b3) = x[3];
+                  uint64_t r = 0;
+                  for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
+                  id(raw091) = r;
+                }
                 else if (can_id == 0x331) { id(m331_flags) = x[0]; id(m331_r) = (x[2] << 8) | x[3]; id(m331_l) = (x[4] << 8) | x[5]; id(m331_blade) = (x[6] << 8) | x[7]; }
                 else if (can_id == 0x311) { id(m311_blade) = x[2]; }
               }
@@ -362,7 +385,7 @@ canbus:
                 uint64_t r = 0;
                 for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
                 if (can_id == 0x081) id(raw081) = r;
-                else if (can_id == 0x3A0) id(raw3a0) = r;
+                else if (can_id == 0x3A0) { id(raw3a0) = r; id(seen_3a0) = true; }
                 else id(raw301) = r;
               }
               if (can_id == 0x301 && x.size() == 8) {
@@ -370,7 +393,12 @@ canbus:
                 id(f301_b0) = x[0]; id(f301_b1) = x[1]; id(f301_b2) = x[2]; id(f301_b6) = x[6];
               }
               if (x.size() == 8) {   // FW7: motors / boundary signal
-                if (can_id == 0x091) { id(m091_b2) = x[2]; id(m091_b3) = x[3]; }
+                if (can_id == 0x091) {
+                  id(m091_b2) = x[2]; id(m091_b3) = x[3];
+                  uint64_t r = 0;
+                  for (int i = 0; i < 8; i++) r = (r << 8) | x[i];
+                  id(raw091) = r;
+                }
                 else if (can_id == 0x331) { id(m331_flags) = x[0]; id(m331_r) = (x[2] << 8) | x[3]; id(m331_l) = (x[4] << 8) | x[5]; id(m331_blade) = (x[6] << 8) | x[7]; }
                 else if (can_id == 0x311) { id(m311_blade) = x[2]; }
               }
@@ -521,6 +549,15 @@ switch:
     pin: GPIO14
     restore_mode: RESTORE_DEFAULT_OFF
 
+  # FW9: publish raw 0x091 for the boundary-wire calibration. Leave OFF normally (it changes a lot).
+  - platform: template
+    id: log_091
+    name: "Log raw boundary frames"
+    icon: mdi:math-log
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
   # Silence watchdog: drop to bypass if either side is silent for > 100 ms while in circuit.
   # Leave OFF on the bench (only one side talks). Turn ON in Fred.
   - platform: template
@@ -576,8 +613,8 @@ interval:
               (unsigned) (r & 0xFF));
             if (id(raw080_txt).state != b) id(raw080_txt).publish_state(b);
           }
-          auto pub8 = [&](uint64_t v, text_sensor::TextSensor *t) {
-            if (v == 0) return;
+          auto pub8 = [&](uint64_t v, text_sensor::TextSensor *t, bool seen) {
+            if (!seen) return;
             char c[32];
             snprintf(c, sizeof(c), "%02X %02X %02X %02X %02X %02X %02X %02X",
               (unsigned) ((v >> 56) & 0xFF), (unsigned) ((v >> 48) & 0xFF), (unsigned) ((v >> 40) & 0xFF),
@@ -585,9 +622,10 @@ interval:
               (unsigned) ((v >> 8) & 0xFF), (unsigned) (v & 0xFF));
             if (t->state != c) t->publish_state(c);
           };
-          pub8(id(raw081), id(raw081_txt));
-          pub8(id(raw3a0), id(raw3a0_txt));
-          pub8(id(raw301), id(raw301_txt));
+          pub8(id(raw081), id(raw081_txt), id(raw081) != 0);
+          pub8(id(raw3a0), id(raw3a0_txt), id(seen_3a0));
+          pub8(id(raw301), id(raw301_txt), id(raw301) != 0);
+          pub8(id(raw091), id(raw091_txt), id(log_091).state && id(raw091) != 0);
           r = id(raw300p06);
           if (r != 0) {
             snprintf(b, sizeof(b), "%02X %02X %02X %02X %02X %02X %02X %02X",
@@ -812,7 +850,9 @@ text_sensor:
       if (!id(in_circuit)) return {"Waiting: gateway not in circuit"};
       if (millis() - id(patched_last_ms) < 500) return {"Holding"};
       switch (id(hold_block)) {
-        case 1: return {"Blocked: cover open"};
+        case 1:   // FW9: b0 is also not 0x01 when he is stopped with a fault and the lid is shut
+          if (id(raw081) != 0 && ((id(raw081) >> 48) & 0x20) == 0) return {"Blocked: stopped, needs Enter"};
+          return {"Blocked: cover open"};
         case 2: return {"Blocked: stopped"};
         case 3: return {"Blocked: test mode"};
         case 4: return {"Blocked: PIN screen"};
@@ -826,8 +866,11 @@ text_sensor:
     lambda: |-
       int b = id(disp_b1);
       if (b < 0) return {"Unknown"};
-      bool cover = (id(disp_b0) & 0x08) != 0;
+      // FW9: lid from 0x081 b1 0x20; b0 bit 0x08 also sets after a lift alarm with the lid shut
+      bool flag = (id(disp_b0) & 0x08) != 0;
+      bool cover = id(raw081) != 0 ? ((id(raw081) >> 48) & 0x20) != 0 : flag;
       if (cover) return {"Cover open / stopped"};
+      if (b == 0x00 && flag) return {"Stopped, lid shut"};
       if (b == 0x00) return {"Paused (press Enter)"};
       if (b == 0x21) return {"Auto (in timer slot)"};
       if (b == 0x24) return {"Auto (outside slot)"};
@@ -850,8 +893,20 @@ text_sensor:
         case 0x06: return {"Mowing"};
         case 0x07: return {"Homing"};
         case 0x09: return {"Paused (press Enter)"};
-        case 0x0A:   // FW8: same screen while charging and once full - split on the charging flag (0x301 b6 0x20)
-          return (id(f301_b6) >= 0 && (id(f301_b6) & 0x20) != 0) ? std::string("Charging") : std::string("Charged");
+        case 0x0A: {   // FW8: same screen while charging and once full - split on the charging flag (0x301 b6 0x20)
+          if (id(dock_cv) < 0) return {"Unknown"};
+          if (id(dock_cv) > 2000) {
+            if (id(f301_b6) >= 0 && (id(f301_b6) & 0x20) != 0) return {"Charging"};
+            return {"Charged"};
+          }
+          // FW9: off the dock. Flashes for a second or so on the move; otherwise he is just idle.
+          if (id(f301_b1) >= 0 && (id(f301_b1) & 0x04) != 0) {
+            if ((id(f301_b6) & 0x10) != 0) return {"Homing"};
+            return {"Mowing"};
+          }
+          if (((id(raw081) >> 32) & 0x80) != 0 && id(m091_b2) >= 12 && id(m091_b3) >= 12) return {"No boundary signal"};
+          return {"Idle, off the dock"};
+        }
         case 0x0D: return {"Auto, outside slot"};
         case 0x13: return {"Home menu"};
         case 0x14: return {"Stay at home / homing"};
@@ -881,6 +936,11 @@ text_sensor:
   - platform: template
     id: raw301_txt
     name: "Raw 0x301"
+    icon: mdi:code-brackets
+    entity_category: diagnostic
+  - platform: template
+    id: raw091_txt
+    name: "Raw 0x091"
     icon: mdi:code-brackets
     entity_category: diagnostic
   - platform: template
@@ -945,9 +1005,34 @@ binary_sensor:
   - platform: template
     name: "Fred paused (needs Enter)"
     icon: mdi:pause-circle-outline
-    lambda: 'return id(disp_b0) >= 0 && (id(disp_b0) & 0x7F) == 0x01 && id(disp_b1) == 0x00;'
+    lambda: 'return id(disp_b1) == 0x00 && id(raw081) != 0 && ((id(raw081) >> 48) & 0x20) == 0;'   # FW9: real lid bit
     filters:
       - delayed_on: 5s
+  # FW9: real lid, lift alarm, warning and switching-off flags (unknown until the frame has been seen)
+  - platform: template
+    name: "Fred lid open"
+    device_class: opening
+    lambda: |-
+      if (id(raw081) == 0) return {};
+      return ((id(raw081) >> 48) & 0x20) != 0;
+  - platform: template
+    name: "Fred lift alarm"          # latched by the main ECU until Enter
+    device_class: problem
+    lambda: |-
+      if (!id(seen_3a0)) return {};
+      return ((id(raw3a0) >> 48) & 0x02) != 0;
+  - platform: template
+    name: "Fred warning active"
+    device_class: problem
+    lambda: |-
+      if (id(raw081) == 0) return {};
+      return ((id(raw081) >> 32) & 0x80) != 0;
+  - platform: template
+    name: "Fred switching off"
+    icon: mdi:power
+    lambda: |-
+      if (id(raw080) == 0) return {};
+      return ((id(raw080) >> 32) & 0x80) != 0;
   # FW7: main ECU spiral cut (long grass), 0x301 b2 bit 0x80
   - platform: template
     name: "Fred spiral cut"
